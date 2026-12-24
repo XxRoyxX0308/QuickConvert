@@ -1,0 +1,402 @@
+//! Runs a tool on files. This is all the work behind the big button, without any window.
+
+use crate::compress::{Level, compress};
+use crate::images::{Format, decode, encode_jpg, read};
+use crate::output::{Output, file_name, size_label, stem};
+use crate::pdf::{self, Builder, Paper, Picture};
+use crate::render::{Cache, Pages};
+use crate::{Result, images};
+use rayon::prelude::*;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, LazyLock};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Task {
+    Merge,
+    /// Takes out the pages with these numbers, counted from 0, into one PDF.
+    TakePages(Vec<usize>),
+    /// Saves every page as its own PDF.
+    EveryPage,
+    Compress(Level),
+    /// The number is pixels per inch.
+    PdfToImages(Format, u32),
+    ImagesToPdf(Paper, bool),
+    ConvertImages(Format),
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// The files that were made.
+    pub files: Vec<PathBuf>,
+    /// Sizes of the original and the new files, for tools that make files smaller.
+    pub sizes: Option<(u64, u64)>,
+    /// What else there is to know, such as files that were skipped.
+    pub notes: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Progress {
+    total: AtomicUsize,
+    done: AtomicUsize,
+    /// Which file is being worked on, and how many there are, if that is done one after another.
+    file: AtomicUsize,
+    files: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl Progress {
+    /// Announces more steps.
+    pub fn expect(&self, steps: usize) {
+        self.total.fetch_add(steps, Relaxed);
+    }
+
+    pub fn step(&self) {
+        self.done.fetch_add(1, Relaxed);
+    }
+
+    /// Starts counting steps from zero for the next file.
+    fn next_file(&self, file: usize, files: usize) {
+        self.total.store(0, Relaxed);
+        self.done.store(0, Relaxed);
+        self.file.store(file, Relaxed);
+        self.files.store(files, Relaxed);
+    }
+
+    /// From 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        let steps = self.done.load(Relaxed) as f32 / self.total.load(Relaxed).max(1) as f32;
+        (self.file.load(Relaxed) as f32 + steps) / self.files.load(Relaxed).max(1) as f32
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    /// Fails once the job is cancelled.
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err("Cancelled".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Leaves room for the window and other programs. Every thread can hold a big picture in memory.
+static WORKERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = cores.div_ceil(2).clamp(2, 8);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("threads can be started")
+});
+
+/// Runs a task and saves the results in `folder`. If it fails, no new files are left.
+pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -> Result<Outcome> {
+    let first = files.first().ok_or("There are no files.")?;
+    let name = stem(first);
+    let mut output = Output::new(folder);
+    let mut outcome = Outcome::default();
+    let work = || match task {
+        Task::Merge => merge(files, &name, &output, progress),
+        Task::TakePages(pages) => {
+            progress.expect(2);
+            let source = open(first)?;
+            progress.step();
+            progress.check()?;
+            let mut builder = Builder::new();
+            builder.add_pages(&source, pages);
+            output.save(
+                &format!("{name} {}", pages_label(pages)),
+                "pdf",
+                &builder.finish()?,
+            )
+        }
+        Task::EveryPage => {
+            let source = open(first)?;
+            let count = source.page_iter().count();
+            progress.expect(count);
+            output = Output::in_new_folder(folder, &format!("{name} pages"))?;
+            (0..count).into_par_iter().try_for_each(|page| {
+                progress.check()?;
+                let mut builder = Builder::new();
+                builder.add_pages(&source, &[page]);
+                output.save(&page_name(&name, page, count), "pdf", &builder.finish()?)?;
+                progress.step();
+                Ok(())
+            })
+        }
+        Task::Compress(level) => {
+            let mut sizes = (0, 0);
+            for (i, file) in files.iter().enumerate() {
+                progress.next_file(i, files.len());
+                let before = std::fs::metadata(file).map_or(0, |m| m.len());
+                let bytes = compress(open(file)?, *level, progress).map_err(|e| blame(file, e))?;
+                let after = bytes.len() as u64;
+                // Less than 3% is not worth another file.
+                if after * 100 > before * 97 {
+                    let name = file_name(file);
+                    outcome
+                        .notes
+                        .push(format!("{name} is already small ({}).", size_label(before)));
+                    continue;
+                }
+                output.save(&format!("{} compressed", stem(file)), "pdf", &bytes)?;
+                sizes = (sizes.0 + before, sizes.1 + after);
+            }
+            outcome.sizes = (sizes.0 > 0).then_some(sizes);
+            Ok(())
+        }
+        Task::PdfToImages(format, dpi) => {
+            let open = |file: &PathBuf| Pages::open(file).map_err(|e| blame(file, e));
+            let sources = files.iter().map(open).collect::<Result<Vec<Pages>>>()?;
+            let total: usize = sources.iter().map(Pages::count).sum();
+            progress.expect(total);
+            if total > 1 {
+                output = Output::in_new_folder(folder, &format!("{name} images"))?;
+            }
+            for (file, source) in files.iter().zip(&sources) {
+                let (name, count) = (stem(file), source.count());
+                (0..count)
+                    .into_par_iter()
+                    .try_for_each_init(Cache::new, |cache, page| {
+                        progress.check()?;
+                        let picture = source.draw(page, *dpi as f32 / 72.0, cache);
+                        let picture = picture.map_err(|e| blame(file, e))?.into();
+                        let bytes = match format {
+                            Format::Jpg => encode_jpg(&picture, images::GOOD_QUALITY, None)?,
+                            Format::Png => images::encode_png(&picture, None)?,
+                        };
+                        let name = if count == 1 {
+                            name.clone()
+                        } else {
+                            page_name(&name, page, count)
+                        };
+                        output.save(&name, format.ending(), &bytes)?;
+                        progress.step();
+                        Ok::<(), String>(())
+                    })?;
+            }
+            Ok(())
+        }
+        Task::ImagesToPdf(paper, border) => {
+            progress.expect(files.len() + 1);
+            let pack = |file: &PathBuf| {
+                progress.check()?;
+                let picture = read(file).and_then(|bytes| Picture::pack(&bytes));
+                progress.step();
+                picture.map_err(|e| blame(file, e))
+            };
+            let pictures = files
+                .par_iter()
+                .map(pack)
+                .collect::<Result<Vec<Picture>>>()?;
+            let mut builder = Builder::new();
+            for picture in pictures {
+                builder.add_picture(picture, *paper, *border);
+            }
+            output.save(&name, "pdf", &builder.finish()?)
+        }
+        Task::ConvertImages(format) => {
+            progress.expect(files.len());
+            let (same, others): (Vec<_>, Vec<_>) =
+                files.iter().partition(|file| format.matches(file));
+            if !same.is_empty() {
+                let kind = format.ending().to_uppercase();
+                let what = match same.as_slice() {
+                    [file] => format!("{} is already a {kind}.", file_name(file)),
+                    _ => format!("{} images are already {kind}.", same.len()),
+                };
+                outcome.notes.push(what);
+            }
+            others.into_par_iter().try_for_each(|file| {
+                progress.check()?;
+                let convert = || decode(&read(file)?)?.upright().encode(*format);
+                let bytes = convert().map_err(|e| blame(file, e))?;
+                output.save(&stem(file), format.ending(), &bytes)?;
+                progress.step();
+                Ok(())
+            })
+        }
+    };
+    // Broken files can surprise the libraries that read them.
+    let result = catch_unwind(AssertUnwindSafe(|| WORKERS.install(work)))
+        .unwrap_or_else(|_| Err("Something in these files could not be read.".to_owned()))
+        .and_then(|()| progress.check());
+    match result {
+        Ok(()) => {
+            outcome.files = output.finish();
+            Ok(outcome)
+        }
+        Err(error) => {
+            output.undo();
+            Err(error)
+        }
+    }
+}
+
+fn merge(files: &[PathBuf], name: &str, output: &Output, progress: &Progress) -> Result<()> {
+    progress.expect(files.len() + 1);
+    let mut builder = Builder::new();
+    for file in files {
+        progress.check()?;
+        builder.add_file(&open(file)?, &stem(file));
+        progress.step();
+    }
+    output.save(&format!("{name} merged"), "pdf", &builder.finish()?)
+}
+
+fn open(file: &Path) -> Result<lopdf::Document> {
+    pdf::open(file).map_err(|error| blame(file, error))
+}
+
+fn blame(file: &Path, error: String) -> String {
+    format!("{}: {error}", file_name(file))
+}
+
+/// "report page 007", with as many digits as the last page needs, so that names sort well.
+fn page_name(name: &str, page: usize, count: usize) -> String {
+    let digits = count.to_string().len();
+    format!("{name} page {:0digits$}", page + 1)
+}
+
+/// "page 4", "pages 1-3, 5", or "selected pages" if that gets too long for a file name.
+fn pages_label(pages: &[usize]) -> String {
+    let list = list_pages(pages);
+    match pages.len() {
+        1 => format!("page {list}"),
+        _ if list.len() <= 40 => format!("pages {list}"),
+        _ => "selected pages".to_owned(),
+    }
+}
+
+/// Page numbers as people write them. `[0, 1, 2, 4]` becomes "1-3, 5".
+pub fn list_pages(pages: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == page => *end = page,
+            _ => runs.push((page, page)),
+        }
+    }
+    let runs: Vec<String> = runs
+        .into_iter()
+        .map(|(a, b)| {
+            if a == b {
+                format!("{}", a + 1)
+            } else {
+                format!("{}-{}", a + 1, b + 1)
+            }
+        })
+        .collect();
+    runs.join(", ")
+}
+
+/// Reads "1-3, 5" as `[0, 1, 2, 4]`, in the order of the document.
+pub fn parse_pages(text: &str, count: usize) -> Result<Vec<usize>> {
+    let mut pages = std::collections::BTreeSet::new();
+    let parts = text
+        .split([',', ';', '\u{ff0c}', '\u{3001}'])
+        .map(str::trim);
+    for part in parts.filter(|part| !part.is_empty()) {
+        let number = |text: &str| -> Result<usize> {
+            let n: usize = text
+                .trim()
+                .parse()
+                .map_err(|_| format!("\"{part}\" is not a page. Write pages like 1-3, 5"))?;
+            if n == 0 || n > count {
+                return Err(match count {
+                    1 => "This PDF has only 1 page".to_owned(),
+                    _ => format!("There is no page {n}. This PDF has {count} pages"),
+                });
+            }
+            Ok(n - 1)
+        };
+        match part.split_once(['-', '\u{2013}']) {
+            Some((from, to)) => {
+                let (from, to) = (number(from)?, number(to)?);
+                pages.extend(from.min(to)..=from.max(to));
+            }
+            None => {
+                pages.insert(number(part)?);
+            }
+        }
+    }
+    Ok(pages.into_iter().collect())
+}
+
+/// A job that runs in the background.
+pub struct Running {
+    pub progress: Arc<Progress>,
+    result: Receiver<Result<Outcome>>,
+}
+
+impl Running {
+    pub fn start(
+        task: Task,
+        files: Vec<PathBuf>,
+        folder: PathBuf,
+        done: impl FnOnce() + Send + 'static,
+    ) -> Running {
+        let progress = Arc::new(Progress::default());
+        let (tx, result) = channel();
+        let shared = progress.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run(&task, &files, &folder, &shared));
+            done();
+        });
+        Running { progress, result }
+    }
+
+    pub fn result(&self) -> Option<Result<Outcome>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("The work stopped unexpectedly.".to_owned()))
+            }
+        }
+    }
+
+    /// Stops and waits until the unfinished files are removed.
+    pub fn stop(self) {
+        self.progress.cancel();
+        let _ = self.result.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_lists() {
+        assert_eq!(list_pages(&[0, 1, 2, 4]), "1-3, 5");
+        assert_eq!(list_pages(&[]), "");
+        assert_eq!(parse_pages("1-3, 5", 9), Ok(vec![0, 1, 2, 4]));
+        assert_eq!(parse_pages(" 5,3 - 1,, 2 ", 9), Ok(vec![0, 1, 2, 4]));
+        assert_eq!(parse_pages("", 9), Ok(vec![]));
+        assert_eq!(parse_pages("2\u{3001}4\u{ff0c}6", 9), Ok(vec![1, 3, 5]));
+        assert!(parse_pages("10", 9).unwrap_err().contains("no page 10"));
+        assert!(parse_pages("0", 9).is_err());
+        assert!(parse_pages("1-", 9).is_err());
+        assert!(parse_pages("two", 9).unwrap_err().contains("\"two\""));
+    }
+
+    #[test]
+    fn page_labels() {
+        assert_eq!(page_name("a", 6, 120), "a page 007");
+        assert_eq!(pages_label(&[3]), "page 4");
+        assert_eq!(pages_label(&[0, 1, 2, 4]), "pages 1-3, 5");
+        let odd: Vec<usize> = (0..60).step_by(2).collect();
+        assert_eq!(pages_label(&odd), "selected pages");
+    }
+}

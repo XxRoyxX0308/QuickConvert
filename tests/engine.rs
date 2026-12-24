@@ -1,0 +1,815 @@
+//! Runs every tool on real files and looks at the results.
+
+mod common;
+
+use common::*;
+use convertdesk::compress::Level;
+use convertdesk::images::{self, Format};
+use convertdesk::job::{Outcome, Progress, Running, Task, run};
+use convertdesk::pdf::Paper;
+use convertdesk::render::{Cache, Pages};
+use image::{DynamicImage, RgbImage};
+use lopdf::{Document, Object, Stream, decode_text_string, dictionary};
+use std::path::{Path, PathBuf};
+
+fn go(task: Task, files: &[PathBuf], folder: &Path) -> convertdesk::Result<Outcome> {
+    run(&task, files, folder, &Progress::default())
+}
+
+/// The color of every page, away from its text and picture.
+fn page_colors(path: &Path) -> Vec<[u8; 3]> {
+    let pages = Pages::open(path).unwrap();
+    (0..pages.count())
+        .map(|i| {
+            pages
+                .draw(i, 0.2, &Cache::new())
+                .unwrap()
+                .get_pixel(30, 40)
+                .0
+        })
+        .collect()
+}
+
+fn assert_colors(path: &Path, expected: &[[u8; 3]]) {
+    let colors = page_colors(path);
+    let same =
+        colors.len() == expected.len() && colors.iter().zip(expected).all(|(&a, &b)| close(a, b));
+    assert!(same, "{colors:?} instead of {expected:?}");
+}
+
+/// Everything that is written in a file, unpacked.
+fn all_text(path: &Path) -> String {
+    let doc = Document::load(path).unwrap();
+    let mut text = String::new();
+    for object in doc.objects.values() {
+        match object {
+            Object::Stream(s) => {
+                let content = s.get_plain_content().unwrap_or_default();
+                text += &format!("{:?} {}\n", s.dict, String::from_utf8_lossy(&content));
+            }
+            other => text += &format!("{other:?}\n"),
+        }
+    }
+    text
+}
+
+/// Titles of the bookmarks, with two spaces for every level, and the page they lead to.
+fn bookmarks(doc: &Document) -> Vec<(String, usize)> {
+    fn walk(
+        doc: &Document,
+        parent: &lopdf::Dictionary,
+        depth: usize,
+        list: &mut Vec<(String, usize)>,
+    ) {
+        let pages: Vec<_> = doc.page_iter().collect();
+        let mut next = parent.get(b"First").ok().cloned();
+        while let Some(id) = next {
+            let item = doc.get_dictionary(id.as_reference().unwrap()).unwrap();
+            let title = decode_text_string(item.get(b"Title").unwrap()).unwrap();
+            let target = item.get(b"Dest").unwrap().as_array().unwrap()[0]
+                .as_reference()
+                .unwrap();
+            let page = pages.iter().position(|&page| page == target).unwrap();
+            list.push((format!("{}{title}", "  ".repeat(depth)), page));
+            walk(doc, item, depth + 1, list);
+            next = item.get(b"Next").ok().cloned();
+        }
+    }
+    let mut list = Vec::new();
+    if let Ok(outlines) = doc.catalog().unwrap().get_deref(b"Outlines", doc) {
+        walk(doc, outlines.as_dict().unwrap(), 0, &mut list);
+    }
+    list
+}
+
+/// The page that the link on `page` leads to.
+fn link_target(doc: &Document, page: usize) -> Option<usize> {
+    let pages: Vec<_> = doc.page_iter().collect();
+    let notes = doc.get_page_annotations(pages[page]).unwrap();
+    let link = notes
+        .iter()
+        .find(|n| n.get(b"Subtype").unwrap().as_name().unwrap() == b"Link")
+        .unwrap();
+    let place = link
+        .get(b"A")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"D")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let target = place[0].as_reference().ok()?;
+    Some(pages.iter().position(|&page| page == target).unwrap())
+}
+
+fn field_names(doc: &Document) -> Vec<String> {
+    let form = doc
+        .catalog()
+        .unwrap()
+        .get_deref(b"AcroForm", doc)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let fields = form.get_deref(b"Fields", doc).unwrap().as_array().unwrap();
+    let name = |field: &Object| {
+        let field = doc.dereference(field).unwrap().1.as_dict().unwrap();
+        decode_text_string(field.get(b"T").unwrap()).unwrap()
+    };
+    fields.iter().map(name).collect()
+}
+
+#[test]
+fn merge_keeps_pages_links_bookmarks_and_forms() {
+    let dir = folder("merge");
+    let (a, b) = (dir.join("\u{5831}\u{544a} a.pdf"), dir.join("b.pdf"));
+    report(&a, "a", &[RED, GREEN, BLUE]);
+    report(&b, "b", &[BLUE, RED]);
+    let outcome = go(Task::Merge, &[a.clone(), b.clone(), a], &dir).unwrap();
+
+    let file = dir.join("\u{5831}\u{544a} a merged.pdf");
+    assert_eq!(outcome.files, std::slice::from_ref(&file));
+    assert_colors(&file, &[RED, GREEN, BLUE, BLUE, RED, RED, GREEN, BLUE]);
+    let doc = Document::load(&file).unwrap();
+    let chapter = "  \u{7b2c}\u{4e00}\u{7ae0}";
+    let expected = [
+        ("\u{5831}\u{544a} a", 0),
+        (chapter, 0),
+        ("    The end", 2),
+        ("b", 3),
+        (chapter, 3),
+        ("    The end", 4),
+        ("\u{5831}\u{544a} a", 5),
+        (chapter, 5),
+        ("    The end", 7),
+    ];
+    let found = bookmarks(&doc);
+    let found: Vec<(&str, usize)> = found
+        .iter()
+        .map(|(title, page)| (title.as_str(), *page))
+        .collect();
+    assert_eq!(found, expected);
+    let links: Vec<_> = (0..8).map(|page| link_target(&doc, page)).collect();
+    assert_eq!(links, [2, 2, 2, 4, 4, 7, 7, 7].map(Some));
+    assert_eq!(
+        field_names(&doc),
+        [
+            "field0", "field1", "field2", "field0 2", "field1 2", "field0 3", "field1 3",
+            "field2 2"
+        ]
+    );
+}
+
+#[test]
+fn taken_pages_bring_nothing_else_along() {
+    let dir = folder("take");
+    let file = dir.join("r.pdf");
+    report(&file, "r", &[RED, GREEN, BLUE, RED]);
+    let outcome = go(
+        Task::TakePages(vec![1, 3]),
+        std::slice::from_ref(&file),
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(outcome.files, [dir.join("r pages 2, 4.pdf")]);
+    assert_colors(&outcome.files[0], &[GREEN, RED]);
+
+    let text = all_text(&outcome.files[0]);
+    for (page, stays) in [(0, false), (1, true), (2, false), (3, true)] {
+        assert_eq!(
+            text.contains(&format!("Secret {page}")),
+            stays,
+            "text of page {page}"
+        );
+        assert_eq!(
+            text.contains(&format!("Typed {page}")),
+            stays,
+            "field of page {page}"
+        );
+        assert_eq!(
+            text.contains(&format!("/Width {}", 20 + page)),
+            stays,
+            "picture of page {page}"
+        );
+    }
+    let doc = Document::load(&outcome.files[0]).unwrap();
+    assert_eq!(field_names(&doc), ["field1", "field3"]);
+    assert_eq!(link_target(&doc, 0), Some(1));
+
+    // The link goes to a page that is not there any more.
+    let outcome = go(Task::TakePages(vec![0]), &[file], &dir).unwrap();
+    assert_eq!(outcome.files, [dir.join("r page 1.pdf")]);
+    assert_eq!(
+        link_target(&Document::load(&outcome.files[0]).unwrap(), 0),
+        None
+    );
+}
+
+#[test]
+fn every_page_gets_its_own_file() {
+    let dir = folder("every");
+    let file = dir.join("r.pdf");
+    let colors: Vec<[u8; 3]> = [RED, GREEN, BLUE].into_iter().cycle().take(11).collect();
+    report(&file, "r", &colors);
+    let outcome = go(Task::EveryPage, &[file], &dir).unwrap();
+    assert_eq!(names(&dir), ["r pages", "r.pdf"]);
+    assert_eq!(outcome.files.len(), 11);
+    assert_eq!(outcome.files[8], dir.join("r pages").join("r page 09.pdf"));
+    for (file, color) in outcome.files.iter().zip(colors) {
+        assert_colors(file, &[color]);
+    }
+}
+
+/// Average difference between two pictures of the same page.
+fn difference(a: &Path, b: &Path) -> f64 {
+    let draw = |path| {
+        Pages::open(path)
+            .unwrap()
+            .draw(0, 1.0, &Cache::new())
+            .unwrap()
+    };
+    let (a, b) = (draw(a), draw(b));
+    assert_eq!(a.dimensions(), b.dimensions());
+    let sum: u64 = a
+        .as_raw()
+        .iter()
+        .zip(b.as_raw())
+        .map(|(a, b)| a.abs_diff(*b) as u64)
+        .sum();
+    sum as f64 / a.as_raw().len() as f64
+}
+
+fn size(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+#[test]
+fn compressing_shrinks_photos_and_keeps_the_look() {
+    let dir = folder("compress");
+    let file = dir.join("scan.pdf");
+    // The same photo twice, and the bigger one counts: 400 points are 833 pixels at 150 dpi.
+    let content = "q 400 0 0 300 50 450 cm /Photo Do Q q 80 0 0 60 50 50 cm /Photo Do Q";
+    page_with(
+        &file,
+        content,
+        vec![("Photo", jpg_stream(&photo(2400, 1800)))],
+    );
+    let mut sizes = vec![size(&file)];
+    for (level, width) in [
+        (Level::Light, 1222),
+        (Level::Balanced, 833),
+        (Level::Strong, 533),
+    ] {
+        let outcome = go(Task::Compress(level), std::slice::from_ref(&file), &dir).unwrap();
+        let new = &outcome.files[0];
+        assert!(
+            all_text(new).contains(&format!("/Width {width}")),
+            "{level:?}"
+        );
+        assert!(
+            difference(&file, new) < 8.0,
+            "{level:?} differs by {}",
+            difference(&file, new)
+        );
+        assert_eq!(outcome.sizes, Some((sizes[0], size(new))));
+        sizes.push(size(new));
+    }
+    assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
+    assert!(sizes[2] * 5 < sizes[0], "{sizes:?}");
+}
+
+#[test]
+fn compressing_understands_other_kinds_of_pictures() {
+    let dir = folder("kinds");
+    let file = dir.join("kinds.pdf");
+    let image = photo(1200, 1200);
+    let raw = |space: Object, bytes: Vec<u8>| {
+        Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 1200, "Height" => 1200,
+                "ColorSpace" => space, "BitsPerComponent" => 8,
+            },
+            bytes,
+        )
+    };
+    // See-through towards the right.
+    let mask: Vec<u8> = (0..1200 * 1200)
+        .map(|i| (255 - i % 1200 * 255 / 1200) as u8)
+        .collect();
+    let mut faded = raw("DeviceRGB".into(), image.as_raw().clone());
+    faded.dict.set("SMask", raw("DeviceGray".into(), mask));
+    let gray = DynamicImage::from(image.clone()).into_luma8().into_raw();
+    // Four colors, in wide stripes.
+    let palette = [RED, GREEN, BLUE, WHITE].concat();
+    let indexed = vec![
+        "Indexed".into(),
+        "DeviceRGB".into(),
+        3.into(),
+        Object::String(palette, lopdf::StringFormat::Hexadecimal),
+    ];
+    let stripes = (0..1200 * 1200).map(|i| (i % 1200 / 300) as u8).collect();
+    // Black and white are swapped, so this one must stay as it is.
+    let mut negative = raw("DeviceGray".into(), gray.clone());
+    negative.dict.set("Decode", vec![1.into(), 0.into()]);
+    page_with(
+        &file,
+        "0.2 0.6 0.9 rg 0 0 595 842 re f \
+         q 250 0 0 250 20 550 cm /Faded Do Q q 250 0 0 250 300 550 cm /Gray Do Q \
+         q 250 0 0 250 20 250 cm /Stripes Do Q q 250 0 0 250 300 250 cm /Negative Do Q",
+        vec![
+            ("Faded", faded),
+            ("Gray", raw("DeviceGray".into(), gray)),
+            ("Stripes", raw(indexed.into(), stripes)),
+            ("Negative", negative),
+        ],
+    );
+    let outcome = go(
+        Task::Compress(Level::Balanced),
+        std::slice::from_ref(&file),
+        &dir,
+    )
+    .unwrap();
+    let new = &outcome.files[0];
+    assert!(
+        difference(&file, new) < 3.0,
+        "differs by {}",
+        difference(&file, new)
+    );
+    assert!(size(new) * 3 < size(&file));
+}
+
+#[test]
+fn a_color_list_made_of_itself_is_left_alone() {
+    let dir = folder("circle");
+    let file = dir.join("circle.pdf");
+    let picture = Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 9, "Height" => 9,
+            "ColorSpace" => Object::Reference((900, 0)), "BitsPerComponent" => 8,
+        },
+        vec![0; 81],
+    );
+    page_with(&file, "/P Do", vec![("P", picture)]);
+    let mut doc = Document::load(&file).unwrap();
+    let list = vec![
+        "Indexed".into(),
+        Object::Reference((900, 0)),
+        0.into(),
+        Object::string_literal("abc"),
+    ];
+    doc.set_object((900, 0), list);
+    doc.save(&file).unwrap();
+    assert!(go(Task::Compress(Level::Strong), &[file], &dir).is_ok());
+}
+
+#[test]
+fn small_files_are_not_compressed_again() {
+    let dir = folder("small");
+    let file = dir.join("r.pdf");
+    page_with(&file, "0 0 10 10 re f", vec![]);
+    let bytes = go(Task::Merge, std::slice::from_ref(&file), &dir).unwrap();
+    let merged = bytes.files[0].clone();
+    let outcome = go(Task::Compress(Level::Strong), &[merged], &dir).unwrap();
+    assert_eq!(outcome.files, Vec::<PathBuf>::new());
+    assert!(
+        outcome.notes[0].contains("already small"),
+        "{:?}",
+        outcome.notes
+    );
+    assert_eq!(outcome.sizes, None);
+}
+
+#[test]
+fn pages_become_pictures() {
+    let dir = folder("pictures");
+    let (a, b) = (dir.join("a.pdf"), dir.join("b.pdf"));
+    report(&a, "a", &[RED, GREEN]);
+    report(&b, "b", &[BLUE]);
+    let outcome = go(
+        Task::PdfToImages(Format::Png, 144),
+        &[a.clone(), b.clone()],
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        names(&dir.join("a images")),
+        ["a page 1.png", "a page 2.png", "b.png"]
+    );
+    for (file, color) in outcome.files.iter().zip([RED, GREEN, BLUE]) {
+        let image = image::open(file).unwrap().into_rgb8();
+        assert_eq!(image.dimensions(), (600, 800));
+        assert!(close(image.get_pixel(300, 400).0, color));
+        // The black picture in the lower left corner.
+        assert!(close(image.get_pixel(60, 740).0, [0, 0, 0]));
+    }
+    // A single page does not need a folder.
+    let outcome = go(Task::PdfToImages(Format::Jpg, 72), &[b], &dir).unwrap();
+    assert_eq!(outcome.files, [dir.join("b.jpg")]);
+    assert_eq!(
+        image::image_dimensions(&outcome.files[0]).unwrap(),
+        (300, 400)
+    );
+}
+
+/// Draws the page that has one picture, cut to where the picture is.
+fn draw_cut(path: &Path, page: usize) -> RgbImage {
+    let image = Pages::open(path)
+        .unwrap()
+        .draw(page, 1.0, &Cache::new())
+        .unwrap();
+    let inked = |p: &image::Rgb<u8>| !close(p.0, WHITE);
+    let (mut x1, mut y1, mut x2, mut y2) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, _) in image.enumerate_pixels().filter(|(_, _, p)| inked(p)) {
+        (x1, y1, x2, y2) = (x1.min(x), y1.min(y), x2.max(x), y2.max(y));
+    }
+    image::imageops::crop_imm(&image, x1, y1, x2 - x1 + 1, y2 - y1 + 1).to_image()
+}
+
+#[test]
+fn photos_stand_upright_in_the_pdf() {
+    let dir = folder("upright");
+    let image = three_colors(320, 200);
+    let files: Vec<PathBuf> = (1..=8)
+        .map(|turn| dir.join(format!("photo {turn}.jpg")))
+        .collect();
+    for (file, turn) in files.iter().zip(1..) {
+        turned_jpg(file, &image, turn);
+    }
+    let outcome = go(Task::ImagesToPdf(Paper::Picture, false), &files, &dir).unwrap();
+    assert_eq!(outcome.files, [dir.join("photo 1.pdf")]);
+    let pages = Pages::open(&outcome.files[0]).unwrap();
+    for (page, turn) in (1..=8).enumerate() {
+        let mut upright = DynamicImage::from(image.clone());
+        upright.apply_orientation(image::metadata::Orientation::from_exif(turn).unwrap());
+        let upright = upright.into_rgb8();
+        let drawn = pages.draw(page, 1.0, &Cache::new()).unwrap();
+        assert_eq!(drawn.dimensions(), upright.dimensions(), "turn {turn}");
+        for (x, y) in [(0.2, 0.2), (0.8, 0.2), (0.2, 0.8), (0.8, 0.8)] {
+            let at = |i: &RgbImage| {
+                i.get_pixel(
+                    (x * i.width() as f32) as u32,
+                    (y * i.height() as f32) as u32,
+                )
+                .0
+            };
+            assert!(
+                close(at(&drawn), at(&upright)),
+                "turn {turn}, corner {x} {y}"
+            );
+        }
+    }
+    // The JPGs are inside without any change.
+    let original = std::fs::read(&files[5]).unwrap();
+    let doc = Document::load(&outcome.files[0]).unwrap();
+    assert!(
+        doc.objects
+            .values()
+            .any(|o| o.as_stream().is_ok_and(|s| s.content == original))
+    );
+}
+
+#[test]
+fn pictures_fit_on_paper() {
+    let dir = folder("paper");
+    let (wide, tall, clear) = (dir.join("1.webp"), dir.join("2.bmp"), dir.join("3.png"));
+    three_colors(2000, 1000).save(&wide).unwrap();
+    three_colors(500, 2000).save(&tall).unwrap();
+    half_clear(100, 80).save(&clear).unwrap();
+    let files = [wide, tall, clear];
+    let outcome = go(Task::ImagesToPdf(Paper::A4, true), &files, &dir).unwrap();
+    let pages = Pages::open(&outcome.files[0]).unwrap();
+    let sizes: Vec<_> = (0..3).map(|i| pages.size(i)).collect();
+    assert_eq!(sizes, [(842.0, 595.0), (595.0, 842.0), (842.0, 595.0)]);
+    // 28 points stay empty at the edge that is reached first.
+    let near = |image: &RgbImage, w: u32, h: u32| {
+        image.width().abs_diff(w) <= 1 && image.height().abs_diff(h) <= 1
+    };
+    assert!(near(&draw_cut(&outcome.files[0], 0), 786, 393));
+    assert!(near(&draw_cut(&outcome.files[0], 1), 197, 786));
+    // Small pictures are not blown up, and the see-through half stays white.
+    assert!(near(&draw_cut(&outcome.files[0], 2), 50, 80));
+}
+
+#[test]
+fn pictures_are_converted() {
+    let dir = folder("convert");
+    let (clear, phone, png) = (
+        dir.join("clear.webp"),
+        dir.join("phone.jpg"),
+        dir.join("b.png"),
+    );
+    half_clear(100, 80).save(&clear).unwrap();
+    turned_jpg(&phone, &three_colors(320, 200), 6);
+    three_colors(64, 64).save(&png).unwrap();
+    let files = [clear, phone, png];
+
+    let outcome = go(Task::ConvertImages(Format::Jpg), &files, &dir).unwrap();
+    assert_eq!(outcome.files, [dir.join("b.jpg"), dir.join("clear.jpg")]);
+    assert_eq!(outcome.notes, ["phone.jpg is already a JPG."]);
+    let image = image::open(dir.join("clear.jpg")).unwrap().into_rgb8();
+    assert!(close(image.get_pixel(20, 40).0, RED) && close(image.get_pixel(80, 40).0, WHITE));
+
+    let outcome = go(Task::ConvertImages(Format::Png), &files, &dir).unwrap();
+    assert_eq!(
+        outcome.files,
+        [dir.join("clear.png"), dir.join("phone.png")]
+    );
+    let image = image::open(dir.join("clear.png")).unwrap().into_rgba8();
+    assert_eq!(
+        (image.get_pixel(20, 40).0[3], image.get_pixel(80, 40).0[3]),
+        (255, 0)
+    );
+    let image = image::open(dir.join("phone.png")).unwrap().into_rgb8();
+    assert_eq!(image.dimensions(), (200, 320));
+    assert!(close(image.get_pixel(100, 40).0, RED) && close(image.get_pixel(20, 280).0, BLUE));
+}
+
+#[test]
+fn color_profiles_are_kept() {
+    let dir = folder("profile");
+    let mut profile = vec![7; 200];
+    profile[16..20].copy_from_slice(b"RGB ");
+    let bytes = images::encode_png(&three_colors(30, 30).into(), Some(&profile)).unwrap();
+    let file = dir.join("vivid.png");
+    std::fs::write(&file, bytes).unwrap();
+    let outcome = go(
+        Task::ConvertImages(Format::Jpg),
+        std::slice::from_ref(&file),
+        &dir,
+    )
+    .unwrap();
+    let picture = images::decode(&std::fs::read(&outcome.files[0]).unwrap()).unwrap();
+    assert_eq!(picture.profile.as_ref(), Some(&profile));
+    let outcome = go(Task::ImagesToPdf(Paper::A4, false), &[file], &dir).unwrap();
+    let doc = Document::load(&outcome.files[0]).unwrap();
+    let is_profile = |o: &Object| {
+        o.as_stream()
+            .is_ok_and(|s| s.get_plain_content().unwrap() == profile)
+    };
+    assert!(doc.objects.values().any(is_profile));
+}
+
+#[test]
+fn existing_files_are_never_replaced() {
+    let dir = folder("existing");
+    let file = dir.join("a.pdf");
+    report(&file, "a", &[RED, GREEN]);
+    std::fs::write(dir.join("a page 1.pdf"), "mine").unwrap();
+    std::fs::create_dir(dir.join("a pages")).unwrap();
+    for _ in 0..2 {
+        go(Task::TakePages(vec![0]), std::slice::from_ref(&file), &dir).unwrap();
+        go(Task::EveryPage, std::slice::from_ref(&file), &dir).unwrap();
+    }
+    assert_eq!(
+        names(&dir),
+        [
+            "a page 1 (2).pdf",
+            "a page 1 (3).pdf",
+            "a page 1.pdf",
+            "a pages",
+            "a pages (2)",
+            "a pages (3)",
+            "a.pdf"
+        ]
+    );
+    assert_eq!(std::fs::read(dir.join("a page 1.pdf")).unwrap(), b"mine");
+    assert!(names(&dir.join("a pages")).is_empty());
+}
+
+#[test]
+fn locked_and_broken_files_are_explained() {
+    let dir = folder("broken");
+    let (good, locked, open, broken) = (
+        dir.join("good.pdf"),
+        dir.join("locked.pdf"),
+        dir.join("open.pdf"),
+        dir.join("broken.pdf"),
+    );
+    report(&good, "good", &[RED, GREEN]);
+    lock(&good, &locked, "sesame");
+    // Only the owner password is set. Everyone can open such a file.
+    lock(&good, &open, "");
+    std::fs::write(&broken, "%PDF-1.7 and then nonsense").unwrap();
+    let picture = dir.join("fake.png");
+    std::fs::write(&picture, "not a picture").unwrap();
+    let before = names(&dir);
+
+    let tasks = [
+        Task::Merge,
+        Task::EveryPage,
+        Task::Compress(Level::Strong),
+        Task::PdfToImages(Format::Jpg, 72),
+    ];
+    for task in &tasks {
+        let error = go(task.clone(), std::slice::from_ref(&locked), &dir).unwrap_err();
+        assert!(
+            error.starts_with("locked.pdf") && error.contains("password"),
+            "{task:?}: {error}"
+        );
+        let error = go(task.clone(), std::slice::from_ref(&broken), &dir).unwrap_err();
+        assert!(
+            error.starts_with("broken.pdf") && error.contains("damaged"),
+            "{task:?}: {error}"
+        );
+    }
+    for task in [
+        Task::ConvertImages(Format::Jpg),
+        Task::ImagesToPdf(Paper::A4, false),
+    ] {
+        let error = go(task, std::slice::from_ref(&picture), &dir).unwrap_err();
+        assert!(error.starts_with("fake.png"), "{error}");
+    }
+    let error = go(Task::Merge, &[dir.join("nowhere.pdf")], &dir).unwrap_err();
+    assert!(error.contains("no longer exists"), "{error}");
+    let error = go(
+        Task::Merge,
+        std::slice::from_ref(&good),
+        &dir.join("nowhere"),
+    )
+    .unwrap_err();
+    assert!(error.contains("Could not save"), "{error}");
+    assert_eq!(names(&dir), before);
+
+    let outcome = go(Task::Merge, &[open, good], &dir).unwrap();
+    assert_colors(&outcome.files[0], &[RED, GREEN, RED, GREEN]);
+}
+
+#[test]
+fn cancelling_leaves_nothing_behind() {
+    let dir = folder("cancel");
+    let file = dir.join("a.pdf");
+    let colors: Vec<[u8; 3]> = [RED, GREEN].into_iter().cycle().take(60).collect();
+    report(&file, "a", &colors);
+    for task in [
+        Task::PdfToImages(Format::Png, 200),
+        Task::EveryPage,
+        Task::Merge,
+    ] {
+        let running = Running::start(task, vec![file.clone()], dir.clone(), || {});
+        while running.progress.fraction() == 0.0 {
+            std::thread::yield_now();
+        }
+        running.stop();
+    }
+    let left = names(&dir);
+    // A job that was faster than the cancelling is allowed to keep its files.
+    assert!(!left.contains(&"a images".to_owned()), "{left:?}");
+}
+
+#[test]
+fn chinese_text_without_its_font_is_drawn() {
+    if convertdesk::render::windows_font("msjh.ttc").is_none() {
+        eprintln!("skipped, this computer has no Microsoft JhengHei");
+        return;
+    }
+    let dir = folder("chinese");
+    let file = dir.join("c.pdf");
+    let mut doc = Document::with_version("1.5");
+    let tree = doc.new_object_id();
+    let inner = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "MingLiU",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("CNS1"),
+            "Supplement" => 0,
+        },
+        "DW" => 1000,
+        "FontDescriptor" => dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "MingLiU", "Flags" => 4, "ItalicAngle" => 0,
+            "Ascent" => 800, "Descent" => -200, "CapHeight" => 700, "StemV" => 80,
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+        },
+    });
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "MingLiU",
+        "Encoding" => "UniCNS-UCS2-H", "DescendantFonts" => vec![inner.into()],
+    });
+    // Two characters with many strokes, 100 points high.
+    let content = b"BT /F1 100 Tf 20 50 Td <8F49 63DB> Tj ET".to_vec();
+    let content = doc.add_object(Stream::new(dictionary! {}, content));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => tree, "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 240.into(), 160.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+    });
+    doc.set_object(
+        tree,
+        dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", catalog);
+    doc.save(&file).unwrap();
+
+    let image = Pages::open(&file)
+        .unwrap()
+        .draw(0, 1.0, &Cache::new())
+        .unwrap();
+    image.save(dir.join("c.png")).unwrap();
+    // An empty box or a question mark would have far less ink.
+    for (from, to) in [(20, 120), (120, 220)] {
+        let dark = (from..to).flat_map(|x| (20..150).map(move |y| (x, y)));
+        let ink = dark
+            .filter(|&(x, y)| image.get_pixel(x, y).0[0] < 128)
+            .count();
+        assert!(ink > 1200, "only {ink} dark pixels");
+    }
+}
+
+/// Not a normal test, because it takes a while without optimization:
+///
+///     cargo test --release --test engine -- --ignored --nocapture
+#[test]
+#[ignore]
+fn long_documents_are_fast() {
+    let dir = folder("long");
+    let file = dir.join("long.pdf");
+    let colors: Vec<[u8; 3]> = [RED, GREEN, BLUE].into_iter().cycle().take(2000).collect();
+    report(&file, "long", &colors);
+    let files = [file.clone(), file];
+    for task in [
+        Task::Merge,
+        Task::TakePages((0..2000).step_by(2).collect()),
+        Task::EveryPage,
+        Task::Compress(Level::Balanced),
+        Task::PdfToImages(Format::Jpg, 72),
+    ] {
+        let start = std::time::Instant::now();
+        let outcome = go(
+            task.clone(),
+            &files[..1 + usize::from(task == Task::Merge)],
+            &dir,
+        )
+        .unwrap();
+        let name = format!("{task:?}").chars().take(12).collect::<String>();
+        eprintln!(
+            "{name:12} {:6.2} s, {} files",
+            start.elapsed().as_secs_f32(),
+            outcome.files.len()
+        );
+    }
+}
+
+/// Runs the PDF tools on real files and compares what the pages look like. Set
+/// CONVERTDESK_SAMPLES to a folder with PDFs:
+///
+///     cargo test --release --test engine real_files -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_files_look_the_same_afterwards() {
+    let samples = std::env::var_os("CONVERTDESK_SAMPLES").expect("CONVERTDESK_SAMPLES is set");
+    let dir = folder("real");
+    let mut problems = Vec::new();
+    for entry in std::fs::read_dir(samples).unwrap() {
+        let file = entry.unwrap().path();
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        let original = Pages::open(&file).unwrap();
+        let count = original.count();
+        // Up to 12 pages from all over the file.
+        let some: Vec<usize> = (0..count).step_by(count.div_ceil(12)).collect();
+        let twice: Vec<(usize, usize)> = some
+            .iter()
+            .flat_map(|&p| [(p, p), (p, p + count)])
+            .collect();
+        let moved: Vec<(usize, usize)> = some.iter().copied().zip(0..).collect();
+        let same: Vec<(usize, usize)> = some.iter().map(|&p| (p, p)).collect();
+        for (task, files, pairs, limit) in [
+            (Task::Merge, vec![file.clone(), file.clone()], twice, 0.01),
+            (Task::TakePages(some), vec![file.clone()], moved, 0.01),
+            (
+                Task::Compress(Level::Balanced),
+                vec![file.clone()],
+                same,
+                6.0,
+            ),
+        ] {
+            let outcome = go(task.clone(), &files, &dir).unwrap();
+            let Some(new) = outcome.files.first() else {
+                eprintln!("{name}: {:?}", outcome.notes);
+                continue;
+            };
+            let pages = Pages::open(new).unwrap();
+            let mut worst: f64 = 0.0;
+            for (before, after) in pairs {
+                let a = original.draw(before, 1.0, &Cache::new()).unwrap();
+                let b = pages.draw(after, 1.0, &Cache::new()).unwrap();
+                assert_eq!(a.dimensions(), b.dimensions());
+                let sum: u64 = a
+                    .as_raw()
+                    .iter()
+                    .zip(b.as_raw())
+                    .map(|(a, b)| a.abs_diff(*b) as u64)
+                    .sum();
+                worst = worst.max(sum as f64 / a.as_raw().len() as f64);
+            }
+            let task = format!("{task:?}").chars().take(9).collect::<String>();
+            eprintln!(
+                "{name}: {task} {} -> {} bytes, differs by {worst:.3}",
+                size(&file),
+                size(new)
+            );
+            if worst > limit {
+                problems.push(format!("{name} {task}: {worst:.3}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+}

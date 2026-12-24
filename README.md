@@ -89,5 +89,6 @@ PDFs are read and written with [lopdf](https://crates.io/crates/lopdf) and drawn
 ConvertDesk is free to use, change and share under the [MIT license](LICENSE).
 
 `ConvertDesk.exe` also contains software and fonts made by others. Their licenses are
-in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). Pass that file on together with
-the program.
+in `THIRD-PARTY-LICENSES.txt`, next to the program in every
+[release](https://github.com/XxRoyxX0308/ConvertDesk/releases/latest). Pass that file on
+together with the program.

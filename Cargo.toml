@@ -1,6 +1,6 @@
 [package]
 name = "quickconvert"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Simple PDF and image tools that run on your own computer"
 license = "MIT"

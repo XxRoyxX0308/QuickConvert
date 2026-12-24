@@ -12,8 +12,8 @@ The main tool. It does everything in one place:
 
 1. **Put pages together.** Add as many PDFs and images as you like. Move, turn and
    remove their pages.
-2. **Draw and write.** Use a pen or a marker, write text anywhere, and place pictures
-   such as a signature or a logo, on one page or on all of them.
+2. **Draw and write.** Use a pen or a marker, write text anywhere, in any color, and
+   place pictures such as a signature or a logo, on one page or on all of them.
 3. **Save it the way you need.** As one PDF, one PDF per page, or cut into parts, and
    compressed if you want.
 
@@ -43,8 +43,8 @@ Every change can be undone.
   without a password.
 - Pages that you leave out are really gone. Their text, images and form entries are
   not hidden in the new file.
-- Drawing over something only covers it. What is below stays in the file, so this is
-  no way to hide secrets.
+- Drawing over something only covers it, also in white. What is below stays in the
+  file, so this is no way to hide secrets.
 - Form fields that you draw or write over become a part of the page. The others can
   still be filled in.
 - Text that you write can be searched and copied. It uses the fonts of Windows, and
@@ -68,6 +68,7 @@ Every change can be undone.
 | `Ctrl+O` | Add files |
 | `Ctrl+Z`, `Ctrl+Y` | Undo and redo |
 | `Shift` + click | Pick all pages up to this one |
+| Drag from an empty spot | Pick all pages that the box touches |
 | `Ctrl+A` | Pick all pages |
 | `Delete` | Remove the picked pages, or what is selected on the page |
 | `Shift` + drag | Draw a straight line |
@@ -112,6 +113,7 @@ screenshots. To see how long big files take:
 | `files.rs` | The list of files, and their passwords |
 | `editor.rs` | The main tool: its pages, undo, and how to save |
 | `canvas.rs` | Drawing, writing and placing pictures on a page |
+| `palette.rs` | The colors to choose from, and mixing others |
 | `splitter.rs` | The split tool |
 | `sheets.rs`, `grid.rs` | Show pages with everything on them, and all pages at once |
 | `drawings.rs`, `theme.rs` | The drawings on the cards, and looks |

@@ -399,8 +399,10 @@ impl Builder {
             photos: Vec::new(),
             has_marker: false,
         };
-        let commands: String = marks
-            .iter()
+        let (below_all, others): (Vec<_>, Vec<_>) = marks.iter().partition(|mark| mark.is_marker());
+        let commands: String = below_all
+            .into_iter()
+            .chain(others)
             .map(|mark| marks::commands(mark, &mut needs))
             .collect();
         let Needs {

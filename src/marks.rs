@@ -141,6 +141,11 @@ impl Frame {
 }
 
 impl Mark {
+    /// Markers go below everything else that is put on a page, in the window and in the PDF.
+    pub fn is_marker(&self) -> bool {
+        matches!(self, Mark::Line(line) if line.marker)
+    }
+
     pub fn frame(&self) -> Frame {
         match self {
             Mark::Line(line) => {

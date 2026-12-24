@@ -114,7 +114,7 @@ impl Splitter {
             (
                 Way::TakeOut,
                 "Take out pages",
-                "Click the pages you want in the new PDF.",
+                "Click the pages you want in the new PDF, or drag a box around them.",
             ),
             (
                 Way::Parts,
@@ -175,10 +175,16 @@ impl Splitter {
                 _ => &[],
             },
             editing: false,
+            boxes: self.way == Way::TakeOut,
         };
-        let change = self.grid.draw(ui, &mut self.previews, &shown);
-        let Some(Change::Click(place)) = change else {
-            return;
+        let place = match self.grid.draw(ui, &mut self.previews, &shown) {
+            Some(Change::Click(place)) => place,
+            Some(Change::Pick(pages)) => {
+                self.picked = pages;
+                self.write_field();
+                return;
+            }
+            _ => return,
         };
         match self.way {
             Way::TakeOut => {

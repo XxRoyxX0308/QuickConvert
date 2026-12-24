@@ -4,6 +4,7 @@ use crate::Result;
 use crate::files::READERS;
 use crate::letters::writable;
 use crate::marks::{Color, Image, Line, Mark, Photo, Text, back, turned};
+use crate::palette::{Palette, WHITE};
 use crate::sheets::{self, Previews, Sheet, View};
 use crate::theme::{self, regular};
 use eframe::egui::{
@@ -23,14 +24,16 @@ const MAX_ZOOM: f32 = 5.0;
 /// The mouse does not have to hit exactly. In points on the screen.
 const SLACK: f32 = 6.0;
 
-const INKS: [(&str, Color); 6] = [
+const INKS: [(&str, Color); 7] = [
     ("Black", [26, 26, 26]),
     ("Blue", [30, 64, 200]),
     ("Red", [205, 32, 32]),
     ("Green", [24, 128, 64]),
     ("Orange", [226, 112, 16]),
     ("Violet", [120, 50, 170]),
+    ("White", WHITE),
 ];
+/// White is missing, because nobody would see it.
 const MARKERS: [(&str, Color); 5] = [
     ("Yellow", [255, 235, 90]),
     ("Light green", [175, 240, 145]),
@@ -99,6 +102,9 @@ pub struct Canvas {
     pen: Style,
     marker: Style,
     text: Style,
+    /// The colors for the pen and for text, and those for the marker.
+    inks: Palette,
+    markers: Palette,
     line: Option<Line>,
     selected: Option<usize>,
     dragged: Option<Dragged>,
@@ -130,6 +136,8 @@ impl Default for Canvas {
             pen: style(INKS[1].1, 2.0),
             marker: style(MARKERS[0].1, 14.0),
             text: style(INKS[0].1, 14.0),
+            inks: Palette::new(&INKS),
+            markers: Palette::new(&MARKERS),
             line: None,
             selected: None,
             dragged: None,
@@ -349,7 +357,7 @@ impl Canvas {
         let selected = selected.map(|mark| (**mark).clone());
         if let Some(typing) = &mut self.typing {
             let style = &mut self.text;
-            if draw_style(ui, style, &INKS, "Size", 6.0..=96.0) {
+            if draw_style(ui, style, &mut self.inks, "Size", 6.0..=96.0) {
                 (typing.text.color, typing.text.size) = (style.color, style.size);
             }
         } else if let (Some(mark), Some(index)) = (selected, self.selected) {
@@ -360,15 +368,19 @@ impl Canvas {
             let hint = match self.hand {
                 Hand::Select => "Click something you added to move, change or remove it.",
                 Hand::Pen => {
-                    draw_style(ui, &mut self.pen, &INKS, "Width", 0.5..=20.0);
-                    "Draw with the mouse or a pen. Hold Shift for a straight line."
+                    draw_style(ui, &mut self.pen, &mut self.inks, "Width", 0.5..=20.0);
+                    if self.pen.color == WHITE {
+                        "White covers what is below, but does not remove it from the file."
+                    } else {
+                        "Draw with the mouse or a pen. Hold Shift for a straight line."
+                    }
                 }
                 Hand::Marker => {
-                    draw_style(ui, &mut self.marker, &MARKERS, "Width", 4.0..=40.0);
+                    draw_style(ui, &mut self.marker, &mut self.markers, "Width", 4.0..=40.0);
                     "What is below stays readable. Hold Shift for a straight line."
                 }
                 Hand::Text => {
-                    draw_style(ui, &mut self.text, &INKS, "Size", 6.0..=96.0);
+                    draw_style(ui, &mut self.text, &mut self.inks, "Size", 6.0..=96.0);
                     "Click on the page and type. Enter starts a new line."
                 }
                 Hand::Eraser => "Click or drag over lines to remove them.",
@@ -400,7 +412,7 @@ impl Canvas {
                     color: text.color,
                     size: text.size,
                 };
-                if draw_style(ui, &mut style, &INKS, "Size", 6.0..=96.0) {
+                if draw_style(ui, &mut style, &mut self.inks, "Size", 6.0..=96.0) {
                     (text.color, text.size) = (style.color, style.size);
                     self.text = style;
                 }
@@ -411,9 +423,9 @@ impl Canvas {
                     size: line.width,
                 };
                 let (colors, sizes) = if line.marker {
-                    (&MARKERS[..], 4.0..=40.0)
+                    (&mut self.markers, 4.0..=40.0)
                 } else {
-                    (&INKS[..], 0.5..=20.0)
+                    (&mut self.inks, 0.5..=20.0)
                 };
                 if draw_style(ui, &mut style, colors, "Width", sizes) {
                     (line.color, line.width) = (style.color, style.size);
@@ -942,22 +954,12 @@ fn draw_frame(ui: &egui::Ui, view: &View, mark: &Mark) {
 fn draw_style(
     ui: &mut egui::Ui,
     style: &mut Style,
-    colors: &[(&str, Color)],
+    colors: &mut Palette,
     size: &str,
     sizes: std::ops::RangeInclusive<f32>,
 ) -> bool {
-    let mut changed = false;
     ui.label(theme::strong("Color"));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(name, color) in colors {
-            let chosen = style.color == color;
-            if theme::swatch(ui, sheets::color(color), name, chosen).clicked() {
-                style.color = color;
-                changed = true;
-            }
-        }
-    });
+    let changed = colors.draw(ui, &mut style.color);
     let label = ui.label(theme::strong(size));
     let slider = egui::Slider::new(&mut style.size, sizes)
         .step_by(0.5)

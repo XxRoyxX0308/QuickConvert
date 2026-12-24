@@ -69,7 +69,7 @@ pub struct QuickConvert {
     note: Option<String>,
     error: Option<String>,
     dialog_open: bool,
-    /// Whether a text field had the keyboard until now. Then Escape only leaves the field.
+    /// Whether a text field or a list was open until now. Then Escape only leaves that.
     was_typing: bool,
     /// Asks whether to go, because changes would be lost.
     leaving: Option<Leaving>,
@@ -327,7 +327,7 @@ impl QuickConvert {
         if let Some(leaving) = self.leaving {
             self.ask_about_changes(leaving);
         }
-        self.was_typing = ui.ctx().text_edit_focused();
+        self.was_typing = ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx());
         let working = matches!(self.stage, Stage::Working(_));
         let hovered: Vec<PathBuf> = ui.input(|i| {
             let files = i.raw.hovered_files.iter();

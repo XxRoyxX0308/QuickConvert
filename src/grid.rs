@@ -19,6 +19,8 @@ pub enum Change {
     Remove(usize),
     /// Move a page to the gap before the page that is there now.
     Move(usize, usize),
+    /// Pick exactly these pages.
+    Pick(BTreeSet<u64>),
 }
 
 /// What to show.
@@ -29,17 +31,33 @@ pub struct Shown<'a> {
     pub cuts: &'a [usize],
     /// Whether pages can be moved, turned and removed.
     pub editing: bool,
+    /// Whether a box can be drawn around pages to pick them.
+    pub boxes: bool,
+}
+
+/// A box that is being drawn around pages.
+struct Lasso {
+    /// Where it starts, seen from the upper left corner of all pages.
+    start: Vec2,
+    /// What was picked before.
+    before: BTreeSet<u64>,
+    /// A finger moves everything instead, as everywhere else.
+    is_finger: bool,
 }
 
 #[derive(Default)]
 pub struct Grid {
     /// The page that is being dragged.
     moving: Option<u64>,
+    /// Where the mouse was pressed to draw a box.
+    pressed: Option<Pos2>,
+    lasso: Option<Lasso>,
 }
 
 impl Grid {
-    pub fn is_moving(&self) -> bool {
-        self.moving.is_some()
+    /// Whether the mouse is doing something right now.
+    pub fn is_dragging(&self) -> bool {
+        self.moving.is_some() || self.lasso.is_some()
     }
 
     pub fn draw(
@@ -60,11 +78,20 @@ impl Grid {
             CELL.y,
             rows,
             |ui, visible| {
-                let mut top = ui.cursor().top();
+                let top = ui.cursor().top() - visible.start as f32 * CELL.y;
+                let corner = pos2(left, top);
+                if shown.boxes {
+                    let sense = Sense::CLICK | Sense::DRAG;
+                    let empty = ui.interact(ui.clip_rect(), ui.scope_id().with("empty"), sense);
+                    if empty.drag_started() {
+                        self.pressed = ui.input(|i| i.pointer.press_origin());
+                    } else if empty.clicked() && !shown.picked.is_empty() {
+                        change = Some(Change::Pick(BTreeSet::new()));
+                    }
+                }
                 for row in visible {
                     let size = vec2(ui.available_width(), CELL.y);
                     let (line, _) = ui.allocate_exact_size(size, Sense::hover());
-                    top = line.top() - row as f32 * CELL.y;
                     for place in row * columns..((row + 1) * columns).min(count) {
                         let corner = pos2(left + (place % columns) as f32 * CELL.x, line.top());
                         let cell = Rect::from_min_size(corner, CELL);
@@ -75,7 +102,7 @@ impl Grid {
                 if let Some(id) = self.moving {
                     let from = shown.sheets.iter().position(|sheet| sheet.id == id);
                     let gap = from.map(|from| {
-                        self.drag(ui, pos2(left, top), (columns, rows, count), from)
+                        self.drag(ui, corner, (columns, rows, count), from)
                             .map(|gap| Change::Move(from, gap))
                     });
                     match gap {
@@ -83,6 +110,14 @@ impl Grid {
                         None => self.moving = None,
                     }
                 }
+                if let Some(at) = self.pressed.take() {
+                    self.lasso = Some(Lasso {
+                        start: at - corner,
+                        before: shown.picked.clone(),
+                        is_finger: ui.input(|i| i.any_touches()),
+                    });
+                }
+                change = self.draw_box(ui, corner, columns, shown).or(change.take());
             },
         );
         change
@@ -126,6 +161,53 @@ impl Grid {
         None
     }
 
+    /// Picks all pages that the box touches, in addition to those that were picked before.
+    fn draw_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        corner: Pos2,
+        columns: usize,
+        shown: &Shown,
+    ) -> Option<Change> {
+        let lasso = self.lasso.as_ref()?;
+        let (pointer, by, is_down) = ui.input(|i| {
+            let mouse = &i.pointer;
+            let place = mouse.interact_pos();
+            (place, mouse.delta(), mouse.primary_down())
+        });
+        let is_cancelled = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let mut picked = lasso.before.clone();
+        if lasso.is_finger {
+            let by = vec2(0.0, by.y);
+            ui.scroll_with_delta_animation(by, egui::style::ScrollAnimation::none());
+        } else if let (Some(pointer), false) = (pointer, is_cancelled) {
+            let area = Rect::from_two_pos(corner + lasso.start, pointer);
+            for (place, sheet) in shown.sheets.iter().enumerate() {
+                let at = vec2((place % columns) as f32, (place / columns) as f32);
+                let cell = Rect::from_min_size(corner + at * CELL, CELL);
+                if cell.intersects(area) && paper(sheet, cell).rect.intersects(area) {
+                    picked.insert(sheet.id);
+                }
+            }
+            if is_down {
+                let fill = theme::CARBON.gamma_multiply(0.12);
+                let stroke = Stroke::new(1.0, theme::CARBON);
+                ui.painter().rect(area, 2, fill, stroke, StrokeKind::Inside);
+                // Goes on when the pointer gets to the upper or lower end.
+                ui.scroll_to_rect(Rect::from_center_size(pointer, vec2(1.0, 40.0)), None);
+                ui.ctx().request_repaint();
+            }
+        }
+        if !is_down || is_cancelled {
+            self.lasso = None;
+        }
+        if picked == *shown.picked {
+            return None;
+        }
+        ui.ctx().request_repaint();
+        Some(Change::Pick(picked))
+    }
+
     fn draw_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -139,7 +221,7 @@ impl Grid {
         let preview = previews.get(ui.ctx(), sheet);
         let whole = cell;
         let cell = cell.shrink(5.0);
-        let sense = if shown.editing {
+        let sense = if shown.editing || shown.boxes {
             Sense::click_and_drag()
         } else {
             Sense::click()
@@ -158,8 +240,15 @@ impl Grid {
         } else if response.clicked() {
             change = Some(Change::Click(place));
         }
-        if shown.editing && response.drag_started() {
-            self.moving = Some(sheet.id);
+        let view = paper(sheet, whole);
+        if response.drag_started() {
+            let origin = ui.input(|i| i.pointer.press_origin());
+            // Paper can be moved. Next to it, a box starts, as long as the page is not picked.
+            if shown.editing && (picked || origin.is_some_and(|at| view.rect.contains(at))) {
+                self.moving = Some(sheet.id);
+            } else {
+                self.pressed = origin;
+            }
         }
 
         let is_picked_too = |id: u64| picked && shown.picked.contains(&id);
@@ -173,8 +262,6 @@ impl Grid {
         } else if response.hovered() || is_moving {
             painter.rect_stroke(cell, 8, stroke(1.0), StrokeKind::Inside);
         }
-        let room = Rect::from_min_max(cell.min + vec2(9.0, 9.0), cell.max - vec2(9.0, 34.0));
-        let view = View::fit(sheet, room);
         let strength = if is_moving { 0.35 } else { 1.0 };
         let texture = preview.as_ref();
         sheets::paint(painter, &view, sheet, &sheet.marks, texture, strength);
@@ -223,4 +310,13 @@ impl Grid {
         theme::focus_ring(ui, &response);
         change
     }
+}
+
+/// Where the page itself goes in its cell.
+fn paper(sheet: &Sheet, cell: Rect) -> View {
+    let (above, below) = (vec2(14.0, 14.0), vec2(14.0, 39.0));
+    View::fit(
+        sheet,
+        Rect::from_min_max(cell.min + above, cell.max - below),
+    )
 }

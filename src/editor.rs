@@ -277,7 +277,8 @@ impl Editor {
         if self.sheets.is_empty() {
             return;
         }
-        if ui.is_enabled() && !ui.ctx().text_edit_focused() {
+        let is_free = !ui.ctx().text_edit_focused() && !self.grid.is_dragging();
+        if ui.is_enabled() && is_free {
             self.keys(ui);
         }
         if self.desk == Desk::Draw {
@@ -294,6 +295,7 @@ impl Editor {
                 _ => &[],
             },
             editing: true,
+            boxes: true,
         };
         match self.grid.draw(ui, &mut self.previews, &shown) {
             Some(Change::Click(place)) => self.click(place, ui.input(|i| i.modifiers.shift)),
@@ -304,6 +306,7 @@ impl Editor {
             Some(Change::Turn(place)) => self.turn(BTreeSet::from([self.sheets[place].id]), 90),
             Some(Change::Remove(place)) => self.change("", |sheets| drop(sheets.remove(place))),
             Some(Change::Move(from, gap)) => self.move_to(from, gap),
+            Some(Change::Pick(pages)) => self.pick(pages),
             None => {}
         }
     }
@@ -320,10 +323,7 @@ impl Editor {
         if self.desk == Desk::Pages {
             if pressed(Modifiers::COMMAND, Key::A) {
                 self.pick(self.sheets.iter().map(|sheet| sheet.id).collect());
-            } else if !self.picked.is_empty()
-                && !self.grid.is_moving()
-                && pressed(Modifiers::NONE, Key::Escape)
-            {
+            } else if !self.picked.is_empty() && pressed(Modifiers::NONE, Key::Escape) {
                 self.pick(BTreeSet::new());
             } else if pressed(Modifiers::NONE, Key::Delete) && self.can_remove() {
                 self.remove_picked();
@@ -439,7 +439,7 @@ impl Editor {
         });
         ui.add_space(4.0);
         ui.label(theme::soft(
-            "Click pages to pick them, and drag them to change the order. Double-click a page to draw or write on it.",
+            "Click pages to pick them, or drag a box from an empty spot. Drag a page to move it. Double-click it to draw.",
         ));
     }
 

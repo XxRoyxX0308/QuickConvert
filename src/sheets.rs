@@ -188,8 +188,7 @@ pub fn paint(
     let edge = Stroke::new(1.0, theme::LINE);
     painter.rect(view.rect, 0, theme::SHEET, edge, StrokeKind::Outside);
     let inside = painter.with_clip_rect(painter.clip_rect().intersect(view.rect));
-    let is_marker = |mark: &&Arc<Mark>| matches!(&***mark, Mark::Line(line) if line.marker);
-    for mark in marks.iter().filter(is_marker) {
+    for mark in marks.iter().filter(|mark| mark.is_marker()) {
         paint_mark(&inside, view, mark);
     }
     if let Some(texture) = texture {
@@ -198,7 +197,7 @@ pub fn paint(
         let tint = Color32::WHITE.gamma_multiply(strength);
         inside.add(picture(texture, at, tint));
     }
-    for mark in marks.iter().filter(|mark| !is_marker(mark)) {
+    for mark in marks.iter().filter(|mark| !mark.is_marker()) {
         paint_mark(&inside, view, mark);
     }
 }

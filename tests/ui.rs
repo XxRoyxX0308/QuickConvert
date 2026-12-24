@@ -5,7 +5,8 @@ mod common;
 
 use common::*;
 use eframe::egui::{
-    Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, Vec2, ViewportEvent, ViewportId, vec2,
+    Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, TouchDeviceId, TouchId, TouchPhase,
+    Vec2, ViewportEvent, ViewportId, pos2, vec2,
 };
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -154,6 +155,10 @@ impl Window {
     /// Draws a line on the page. 0, 0 is its upper left corner, and 1, 1 the lower right one.
     fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
         let (from, to) = (self.on_paper(from), self.on_paper(to));
+        self.drag_between(from, to);
+    }
+
+    fn drag_between(&mut self, from: Pos2, to: Pos2) {
         self.hold(from, to);
         self.button(to, false);
         self.harness.run_steps(2);
@@ -403,6 +408,206 @@ fn moving_turning_and_removing_pages() {
 }
 
 #[test]
+fn picking_pages_with_a_box() {
+    let mut window = Window::open("box");
+    let files = window.pdfs(&[("Scan.pdf", &many_colors(40))]);
+    window.click("Edit PDF");
+    window.drop_files(&files);
+    // Starts next to the first page, and ends on page 8, in the second row.
+    let left_of = |window: &Window, n| window.page(n).rect().left_top() - vec2(3.0, 2.0);
+    let (from, to) = (left_of(&window, 2), window.page(8).rect().center());
+    window.hold(from, to);
+    window.shot("box");
+    assert!(window.shows("4 pages picked"));
+    window.button(to, false);
+    window.harness.run_steps(2);
+    let field = |window: &Window| {
+        let field = window.harness.get_by_role(Role::TextInput);
+        field.accesskit_node().value().unwrap()
+    };
+    assert_eq!(field(&window), "2-3, 7-8");
+    // Nothing was moved, and another box adds pages. This one starts below a page.
+    assert!(window.shows("Nothing is changed yet"));
+    let (from, to) = (
+        window.page(10).rect().center_bottom() - vec2(25.0, 12.0),
+        window.page(9).rect().center(),
+    );
+    window.hold(from, to);
+    // What the box does not touch any longer is not picked any longer.
+    assert_eq!(field(&window), "2-3, 7-10");
+    window.harness.event(Event::PointerMoved(from));
+    window.harness.run_steps(2);
+    assert_eq!(field(&window), "2-3, 7-8");
+    window.harness.event(Event::PointerMoved(to));
+    window.harness.run_steps(2);
+    // Escape takes back only this box.
+    window.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(field(&window), "2-3, 7-8");
+    window.button(to, false);
+    window.harness.run_steps(2);
+    assert_eq!(field(&window), "2-3, 7-8");
+
+    // All of them can still be moved, also by the colored part around the paper.
+    let (from, to) = (
+        window.page(2).rect().center_bottom() - vec2(25.0, 12.0),
+        window.page(1).rect().left_center(),
+    );
+    window.hold(from, to);
+    window.button(to, false);
+    window.harness.run_steps(2);
+    let start: Vec<usize> = window.order()[..6].iter().map(|page| page.0).collect();
+    assert_eq!(start, [2, 3, 7, 8, 1, 4]);
+    // A click next to the pages picks nothing.
+    let place = left_of(&window, 6);
+    window.click_at(place);
+    assert!(window.shows("All pages"));
+
+    // At the lower end, the box goes on to pages that were out of sight.
+    let from = left_of(&window, 6);
+    window.hold(from, pos2(600.0, 700.0));
+    window.harness.run_steps(200);
+    window.shot("box scrolled");
+    window.button(pos2(600.0, 700.0), false);
+    window.harness.run_steps(2);
+    let picked = field(&window);
+    assert!(
+        picked.starts_with("6-9, 11-14") && picked.ends_with("36-39"),
+        "{picked}"
+    );
+
+    // The split tool takes out the pages in the box. There, it can also start on a page.
+    window.app().open(Tool::Split);
+    window.drop_files(&files);
+    let (from, to) = (
+        window.page(7).rect().center(),
+        window.page(3).rect().center(),
+    );
+    window.hold(from, to);
+    window.button(to, false);
+    window.harness.run_steps(2);
+    assert!(window.shows("Save 4 pages"));
+    assert_eq!(field(&window), "2-3, 7-8");
+}
+
+#[test]
+fn a_finger_scrolls_instead_of_drawing_a_box() {
+    let mut window = Window::open("finger");
+    let files = window.pdfs(&[("Scan.pdf", &many_colors(40))]);
+    window.click("Split PDF");
+    window.drop_files(&files);
+    let (from, to) = (pos2(600.0, 600.0), pos2(600.0, 200.0));
+    let touch = |window: &mut Window, phase, pos| {
+        window.harness.event(Event::Touch {
+            device_id: TouchDeviceId(0),
+            id: TouchId(0),
+            phase,
+            pos,
+            force: None,
+        });
+    };
+    let before = window.page(6).rect().top();
+    touch(&mut window, TouchPhase::Start, from);
+    window.button(from, true);
+    for i in 1..=10 {
+        let at = from + (to - from) * (i as f32 / 10.0);
+        touch(&mut window, TouchPhase::Move, at);
+        window.harness.event(Event::PointerMoved(at));
+        window.harness.step();
+    }
+    let moved = before - window.page(6).rect().top();
+    assert!((300.0..=400.0).contains(&moved), "{moved}");
+    touch(&mut window, TouchPhase::End, to);
+    window.button(to, false);
+    window.harness.run_steps(2);
+    assert!(window.shows("Click the pages you want"));
+    // The mouse still draws boxes afterwards.
+    window.drag_between(pos2(500.0, 300.0), pos2(500.0, 400.0));
+    assert!(!window.shows("Click the pages you want."));
+}
+
+#[test]
+fn any_color_can_be_mixed() {
+    let mut window = Window::open("colors");
+    let files = window.pdfs(&[("Form.pdf", &[RED])]);
+    window.click("Edit PDF");
+    window.drop_files(&files);
+    window.click("Draw and write");
+    window.click("White");
+    assert!(window.shows("does not remove it"));
+    window.drag((0.1, 0.3), (0.9, 0.3));
+    let color = |window: &mut Window| match window.marks()[0].last() {
+        Some(Mark::Line(line)) => line.color,
+        Some(Mark::Text(text)) => text.color,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(color(&mut window), [255; 3]);
+
+    let part = |window: &Window, name: &str, x: f32, y: f32| {
+        let area = window.harness.get_by_label(name).rect();
+        area.min + area.size() * vec2(x, y)
+    };
+    window.click("Custom color");
+    // White has no hue, so the first one also gets strong.
+    let place = part(&window, "Hue", 0.5, 0.5);
+    window.click_at(place);
+    let place = part(&window, "Shade", 0.999, 0.001);
+    window.click_at(place);
+    window.shot("draw mixer");
+    // Drawing goes on right away, and closes the colors.
+    window.drag((0.1, 0.5), (0.9, 0.5));
+    assert!(window.harness.query_by_label("Hue").is_none());
+    let [r, g, b] = color(&mut window);
+    assert!(r < 5 && g > 250 && b > 250, "{r} {g} {b}");
+    window.shot("draw mixed");
+
+    // Codes work too. Something that is no color changes nothing.
+    window.click("Black");
+    window.click("Custom color");
+    let field = window.harness.get_by_label("Color code");
+    field.focus();
+    window.harness.run_steps(2);
+    window.key(Modifiers::COMMAND, Key::A);
+    window.type_text("ff8000");
+    window.type_text("99");
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(window.harness.query_by_label("Hue").is_none());
+    assert!(window.shows("Page to draw on"));
+    window.drag((0.1, 0.7), (0.9, 0.7));
+    assert_eq!(color(&mut window), [255, 128, 0]);
+
+    // Text that is being typed changes too, and so does what is selected.
+    window.click("Text");
+    let place = window.on_paper((0.3, 0.85));
+    window.click_at(place);
+    window.type_text("Teal");
+    window.click("Custom color");
+    let field = window.harness.get_by_label("Color code");
+    field.focus();
+    window.harness.run_steps(2);
+    window.key(Modifiers::COMMAND, Key::A);
+    window.type_text("#008080");
+    window.shot("draw text mixer");
+    assert_eq!(color(&mut window), [0, 128, 128]);
+    let place = window.on_paper((0.9, 0.1));
+    window.click_at(place);
+
+    // The marker stays below white, in the window and in the PDF.
+    window.click("Marker");
+    assert!(window.harness.query_by_label("White").is_none());
+    window.drag((0.5, 0.1), (0.5, 0.6));
+    window.shot("draw colors");
+    window.click("Save PDF");
+    let pages = Pages::open(&window.results()[0], "").unwrap();
+    let drawn = pages.draw(0, 1.0, &Cache::new()).unwrap();
+    let at = |x: f32, y: f32| {
+        let (width, height) = (drawn.width() as f32, drawn.height() as f32);
+        drawn.get_pixel((x * width) as u32, (y * height) as u32).0
+    };
+    assert!(close(at(0.3, 0.3), WHITE) && close(at(0.5, 0.3), WHITE));
+    assert!(close(at(0.3, 0.7), [255, 128, 0]), "{:?}", at(0.3, 0.7));
+}
+
+#[test]
 fn putting_files_together_in_the_editor() {
     let mut window = Window::open("together");
     let mut files = window.pdfs(&[
@@ -632,6 +837,12 @@ fn changes_are_not_lost_by_accident() {
     window.click("Edit PDF");
     window.drop_files(&files);
     window.click("Remove page 1");
+    // With an open list, Escape only closes that.
+    window.click("Compress");
+    assert!(window.shows("As small as possible"));
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(!window.shows("As small as possible"));
+    assert!(!window.shows("Your changes are not saved"));
     window.key(Modifiers::NONE, Key::Escape);
     assert!(window.shows("Your changes are not saved"));
     window.shot("leaving");

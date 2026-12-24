@@ -219,9 +219,11 @@ pub fn tile(ui: &mut egui::Ui, size: Vec2, icon: &str, name: &str, chosen: bool)
     response
 }
 
+pub const SWATCH: f32 = 32.0;
+
 /// A round spot of color to choose.
 pub fn swatch(ui: &mut egui::Ui, color: Color32, name: &str, chosen: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(SWATCH), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
     let painter = ui.painter();
     painter.circle(rect.center(), 11.0, color, Stroke::new(1.0, INK_SOFT));

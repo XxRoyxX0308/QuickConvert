@@ -2,7 +2,7 @@
 //!
 //!     cargo run --example icon
 
-use convertdesk::{drawings, images};
+use quickconvert::{drawings, images};
 
 fn main() -> std::io::Result<()> {
     let pictures: Vec<(u32, Vec<u8>)> = [16, 24, 32, 48, 64, 128, 256]

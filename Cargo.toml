@@ -1,5 +1,5 @@
 [package]
-name = "convertdesk"
+name = "quickconvert"
 version = "0.1.0"
 edition = "2024"
 description = "Simple PDF and image tools that run on your own computer"

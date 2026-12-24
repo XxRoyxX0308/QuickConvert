@@ -1,4 +1,4 @@
-# ConvertDesk
+# QuickConvert
 
 Simple PDF and image tools for Windows, written in Rust. Pick a tool, drop in your
 files, press one button.
@@ -57,7 +57,7 @@ Needs [Rust](https://rustup.rs) with the Visual Studio C++ build tools.
 
     cargo run --release
 
-The finished program is the single file `target\release\convertdesk.exe`. It needs
+The finished program is the single file `target\release\quickconvert.exe`. It needs
 nothing else and can be copied anywhere.
 
 ## Tests
@@ -65,7 +65,7 @@ nothing else and can be copied anywhere.
     cargo test
 
 The tests make their own PDFs and images, run every tool on them, and drive the real
-window contents off screen. Set `CONVERTDESK_SHOTS` to an existing folder to save
+window contents off screen. Set `QUICKCONVERT_SHOTS` to an existing folder to save
 screenshots. To see how long big files take:
 
     cargo test --release --test engine -- --ignored --nocapture
@@ -92,9 +92,9 @@ PDFs are read and written with [lopdf](https://crates.io/crates/lopdf) and drawn
 
 ## License
 
-ConvertDesk is free to use, change and share under the [MIT license](LICENSE).
+QuickConvert is free to use, change and share under the [MIT license](LICENSE).
 
-`ConvertDesk.exe` also contains software and fonts made by others. Their licenses are
+`QuickConvert.exe` also contains software and fonts made by others. Their licenses are
 in `THIRD-PARTY-LICENSES.txt`, next to the program in every
-[release](https://github.com/XxRoyxX0308/ConvertDesk/releases/latest). Pass that file on
+[release](https://github.com/XxRoyxX0308/QuickConvert/releases/latest). Pass that file on
 together with the program.

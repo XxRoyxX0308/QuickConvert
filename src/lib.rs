@@ -1,4 +1,4 @@
-//! ConvertDesk, simple PDF and image tools.
+//! QuickConvert, simple PDF and image tools.
 //!
 //! - `tool`: the seven tools
 //! - `job`: runs a tool on files, with progress and cancelling

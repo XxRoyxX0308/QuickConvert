@@ -42,7 +42,7 @@ struct Settings {
     format: Format,
 }
 
-pub struct ConvertDesk {
+pub struct QuickConvert {
     ctx: egui::Context,
     /// `None` on the first screen.
     tool: Option<Tool>,
@@ -62,10 +62,10 @@ pub struct ConvertDesk {
     messages: (Sender<Message>, Receiver<Message>),
 }
 
-impl ConvertDesk {
-    pub fn new(ctx: &egui::Context) -> ConvertDesk {
+impl QuickConvert {
+    pub fn new(ctx: &egui::Context) -> QuickConvert {
         theme::apply(ctx);
-        ConvertDesk {
+        QuickConvert {
             ctx: ctx.clone(),
             tool: None,
             waiting: Vec::new(),
@@ -107,7 +107,7 @@ impl ConvertDesk {
             self.note = self
                 .waiting
                 .is_empty()
-                .then(|| "ConvertDesk works with PDFs and images.".to_owned());
+                .then(|| "QuickConvert works with PDFs and images.".to_owned());
             return;
         };
         if matches!(self.stage, Stage::Done(_)) {
@@ -550,7 +550,7 @@ impl ConvertDesk {
                 ));
                 ui.add_space(4.0);
                 ui.label(theme::soft(
-                    "You need to know the password. ConvertDesk cannot find it out, and forgets it when you close the window.",
+                    "You need to know the password. QuickConvert cannot find it out, and forgets it when you close the window.",
                 ));
             }
             Tool::Compress => {
@@ -950,7 +950,7 @@ fn card_response(ui: &mut egui::Ui, rect: Rect, name: &str) -> egui::Response {
     }
 }
 
-impl eframe::App for ConvertDesk {
+impl eframe::App for QuickConvert {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

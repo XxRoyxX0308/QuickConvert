@@ -451,7 +451,7 @@ pub fn line(
     line.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }
 
-/// Replaces folders by the files that are directly inside, as far as ConvertDesk knows them.
+/// Replaces folders by the files that are directly inside, as far as QuickConvert knows them.
 pub fn inside_folders(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {

@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub const DAMAGED: &str = "This PDF is damaged and cannot be read.";
 pub const LOCKED: &str = "This PDF is locked with a password.";
 /// For PDFs that open with a certificate, for example.
-pub const UNKNOWN_LOCK: &str = "This PDF is protected in a way that ConvertDesk does not know.";
+pub const UNKNOWN_LOCK: &str = "This PDF is protected in a way that QuickConvert does not know.";
 
 /// No side of a picture gets longer than this. Wall-sized plans would fill the memory.
 const MAX_SIDE: f32 = 16_000.0;

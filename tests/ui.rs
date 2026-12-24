@@ -1,22 +1,22 @@
 //! Drives the real window contents with simulated mouse and keyboard, off screen.
-//! Set CONVERTDESK_SHOTS to a folder to also save screenshots.
+//! Set QUICKCONVERT_SHOTS to a folder to also save screenshots.
 
 mod common;
 
 use common::*;
-use convertdesk::app::ConvertDesk;
-use convertdesk::tool::Tool;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use lopdf::Document;
+use quickconvert::app::QuickConvert;
+use quickconvert::tool::Tool;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const SIZE: Vec2 = vec2(1120.0, 720.0);
 
 struct Window {
-    harness: Harness<'static, Option<ConvertDesk>>,
+    harness: Harness<'static, Option<QuickConvert>>,
     dir: PathBuf,
 }
 
@@ -27,10 +27,10 @@ impl Window {
 
     fn open_sized(name: &str, size: Vec2) -> Window {
         let mut harness = Harness::builder().with_size(size).wgpu().build_ui_state(
-            |ui, app: &mut Option<ConvertDesk>| match app {
+            |ui, app: &mut Option<QuickConvert>| match app {
                 Some(app) => app.draw(ui),
                 // Fonts take effect on the next frame, so draw nothing on the first one.
-                None => *app = Some(ConvertDesk::new(ui.ctx())),
+                None => *app = Some(QuickConvert::new(ui.ctx())),
             },
             None,
         );
@@ -41,7 +41,7 @@ impl Window {
         }
     }
 
-    fn app(&mut self) -> &mut ConvertDesk {
+    fn app(&mut self) -> &mut QuickConvert {
         self.harness.state_mut().as_mut().unwrap()
     }
 
@@ -143,7 +143,7 @@ impl Window {
     }
 
     fn shot(&mut self, name: &str) {
-        if let Some(folder) = std::env::var_os("CONVERTDESK_SHOTS") {
+        if let Some(folder) = std::env::var_os("QUICKCONVERT_SHOTS") {
             let image = self.harness.render().unwrap();
             image
                 .save(PathBuf::from(folder).join(format!("{name}.png")))
@@ -278,7 +278,7 @@ fn moving_turning_and_removing_pages() {
     window.click("Save 5 pages");
     let results = window.results();
     assert_eq!(results, [window.dir.join("Scan pages 6, 1-2, 4-5.pdf")]);
-    let pages = convertdesk::render::Pages::open(&results[0], "").unwrap();
+    let pages = quickconvert::render::Pages::open(&results[0], "").unwrap();
     let sizes: Vec<_> = (0..5).map(|page| pages.size(page)).collect();
     let (standing, lying) = ((300.0, 400.0), (400.0, 300.0));
     assert_eq!(sizes, [standing, standing, lying, standing, standing]);
@@ -328,7 +328,7 @@ fn passwords_open_locked_files() {
     let results = window.results();
     assert_eq!(results.len(), 3);
     for file in &results {
-        let pages = convertdesk::render::Pages::open(file, "").unwrap();
+        let pages = quickconvert::render::Pages::open(file, "").unwrap();
         assert_eq!(pages.count(), 3);
     }
 

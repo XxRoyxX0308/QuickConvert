@@ -1,4 +1,4 @@
-//! The things ConvertDesk can do, and which files each of them takes.
+//! The things QuickConvert can do, and which files each of them takes.
 
 use std::path::{Path, PathBuf};
 

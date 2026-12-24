@@ -3,16 +3,16 @@
 mod common;
 
 use common::*;
-use convertdesk::compress::Level;
-use convertdesk::images::{self, Format};
-use convertdesk::job::{Input, Outcome, Progress, Running, Task, run};
-use convertdesk::pdf::{PageEdit, Paper};
-use convertdesk::render::{Cache, Pages};
 use image::{DynamicImage, RgbImage};
 use lopdf::{Document, Object, Stream, decode_text_string, dictionary};
+use quickconvert::compress::Level;
+use quickconvert::images::{self, Format};
+use quickconvert::job::{Input, Outcome, Progress, Running, Task, run};
+use quickconvert::pdf::{PageEdit, Paper};
+use quickconvert::render::{Cache, Pages};
 use std::path::{Path, PathBuf};
 
-fn go(task: Task, files: &[PathBuf], folder: &Path) -> convertdesk::Result<Outcome> {
+fn go(task: Task, files: &[PathBuf], folder: &Path) -> quickconvert::Result<Outcome> {
     go_with(task, files, "", folder)
 }
 
@@ -22,7 +22,7 @@ fn go_with(
     files: &[PathBuf],
     password: &str,
     folder: &Path,
-) -> convertdesk::Result<Outcome> {
+) -> quickconvert::Result<Outcome> {
     let input = |path: &PathBuf| Input {
         path: path.clone(),
         password: password.to_owned(),
@@ -825,7 +825,7 @@ fn cancelling_leaves_nothing_behind() {
 
 #[test]
 fn chinese_text_without_its_font_is_drawn() {
-    if convertdesk::render::windows_font("msjh.ttc").is_none() {
+    if quickconvert::render::windows_font("msjh.ttc").is_none() {
         eprintln!("skipped, this computer has no Microsoft JhengHei");
         return;
     }
@@ -913,13 +913,13 @@ fn long_documents_are_fast() {
 }
 
 /// Runs the PDF tools on real files and compares what the pages look like. Set
-/// CONVERTDESK_SAMPLES to a folder with PDFs:
+/// QUICKCONVERT_SAMPLES to a folder with PDFs:
 ///
 ///     cargo test --release --test engine real_files -- --ignored --nocapture
 #[test]
 #[ignore]
 fn real_files_look_the_same_afterwards() {
-    let samples = std::env::var_os("CONVERTDESK_SAMPLES").expect("CONVERTDESK_SAMPLES is set");
+    let samples = std::env::var_os("QUICKCONVERT_SAMPLES").expect("QUICKCONVERT_SAMPLES is set");
     let dir = folder("real");
     let mut problems = Vec::new();
     for entry in std::fs::read_dir(samples).unwrap() {

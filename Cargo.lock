@@ -664,23 +664,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "convertdesk"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui-phosphor",
- "egui_kittest",
- "hayro",
- "image",
- "jpeg-encoder",
- "lopdf",
- "opener",
- "rayon",
- "rfd",
- "winresource",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2928,6 +2911,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "quickconvert"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui-phosphor",
+ "egui_kittest",
+ "hayro",
+ "image",
+ "jpeg-encoder",
+ "lopdf",
+ "opener",
+ "rayon",
+ "rfd",
+ "winresource",
 ]
 
 [[package]]

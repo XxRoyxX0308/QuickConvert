@@ -13,7 +13,7 @@ pub const WHITE: [u8; 3] = [255, 255, 255];
 /// An empty folder for one test. The place is always the same, so old files do not pile up.
 pub fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
-        .join("convertdesk-test")
+        .join("quickconvert-test")
         .join(env!("CARGO_CRATE_NAME"))
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -245,7 +245,7 @@ pub fn page_with(path: &Path, content: &str, objects: Vec<(&str, Stream)>) {
 
 pub fn jpg_stream(image: &RgbImage) -> Stream {
     let bytes =
-        convertdesk::images::encode_jpg(&DynamicImage::from(image.clone()), 95, None).unwrap();
+        quickconvert::images::encode_jpg(&DynamicImage::from(image.clone()), 95, None).unwrap();
     Stream::new(
         dictionary! {
             "Type" => "XObject", "Subtype" => "Image", "Width" => image.width(),

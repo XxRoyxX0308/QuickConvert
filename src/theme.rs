@@ -149,20 +149,22 @@ pub fn button(ui: &mut egui::Ui, text: &str) -> Response {
 
 /// A small square button with a picture instead of words.
 pub fn icon_button(ui: &mut egui::Ui, icon: &str, name: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (_, rect) = ui.allocate_space(Vec2::splat(30.0));
+    icon_button_at(ui, rect, icon, name)
+}
+
+/// The same in a certain place. The name has to be a different one for every button.
+pub fn icon_button_at(ui: &mut egui::Ui, rect: egui::Rect, icon: &str, name: &str) -> Response {
+    let response = ui.interact(rect, ui.scope_id().with(name), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     if response.hovered() {
         ui.painter().rect_filled(rect, 6, CARBON_WASH);
     }
     let color = if response.hovered() { CARBON } else { INK_SOFT };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        regular(18.0),
-        color,
-    );
+    let size = regular(rect.height() * 0.6);
+    let painter = ui.painter();
+    painter.text(rect.center(), Align2::CENTER_CENTER, icon, size, color);
     focus_ring(ui, &response);
     response.on_hover_text(name)
 }

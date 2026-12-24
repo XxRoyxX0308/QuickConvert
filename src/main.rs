@@ -8,8 +8,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ConvertDesk")
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([860.0, 600.0])
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([940.0, 600.0])
             .with_icon(drawings::icon(64)),
         ..Default::default()
     };

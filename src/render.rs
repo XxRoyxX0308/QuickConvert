@@ -4,7 +4,7 @@ use crate::{Result, images};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_interpret::font::{FallbackFontQuery, FontData, FontQuery};
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
-use hayro::hayro_syntax::{LoadPdfError, Pdf};
+use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::RgbImage;
@@ -14,7 +14,9 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 pub const DAMAGED: &str = "This PDF is damaged and cannot be read.";
-pub const LOCKED: &str = "This PDF is locked with a password. Remove the password first.";
+pub const LOCKED: &str = "This PDF is locked with a password.";
+/// For PDFs that open with a certificate, for example.
+pub const UNKNOWN_LOCK: &str = "This PDF is protected in a way that ConvertDesk does not know.";
 
 /// No side of a picture gets longer than this. Wall-sized plans would fill the memory.
 const MAX_SIDE: f32 = 16_000.0;
@@ -27,16 +29,27 @@ pub struct Pages {
 pub type Cache<'a> = RenderCache<'a>;
 
 impl Pages {
-    pub fn open(path: &Path) -> Result<Pages> {
-        let bytes = images::read(path)?;
-        let pdf = guarded(|| Pdf::new(bytes))?.map_err(|error| match error {
-            LoadPdfError::Decryption(_) => LOCKED,
-            LoadPdfError::Invalid => DAMAGED,
-        })?;
-        if pdf.pages().is_empty() {
-            return Err(DAMAGED.to_owned());
+    /// The password is empty for files that have none.
+    pub fn open(path: &Path, password: &str) -> Result<Pages> {
+        Pages::open_with_any(path, &[password.to_owned()]).map(|(pages, _)| pages)
+    }
+
+    /// Tries several passwords, and returns the one that fits.
+    pub fn open_with_any(path: &Path, passwords: &[String]) -> Result<(Pages, String)> {
+        let bytes = Arc::new(images::read(path)?);
+        for password in passwords {
+            let pdf = match guarded(|| Pdf::new_with_password(bytes.clone(), password))? {
+                Ok(pdf) => pdf,
+                Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => continue,
+                Err(LoadPdfError::Decryption(_)) => return Err(UNKNOWN_LOCK.to_owned()),
+                Err(LoadPdfError::Invalid) => return Err(DAMAGED.to_owned()),
+            };
+            if pdf.pages().is_empty() {
+                return Err(DAMAGED.to_owned());
+            }
+            return Ok((Pages { pdf }, password.clone()));
         }
-        Ok(Pages { pdf })
+        Err(LOCKED.to_owned())
     }
 
     pub fn count(&self) -> usize {

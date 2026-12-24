@@ -1,8 +1,9 @@
 //! The list of files a tool works on.
 
 use crate::drawings::thumbnail;
+use crate::job::Input;
 use crate::output::{file_name, size_label};
-use crate::render::Pages;
+use crate::render::{LOCKED, Pages};
 use crate::theme::{self, bold, regular};
 use crate::tool::{Kind, Tool, sort_naturally};
 use crate::{Result, images};
@@ -31,7 +32,12 @@ pub static READERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 pub struct Item {
     id: u64,
     pub path: PathBuf,
+    kind: Kind,
     size: u64,
+    /// The password that opens the file, or an empty text.
+    password: String,
+    /// What is in the password field.
+    typed: String,
     pub state: State,
 }
 
@@ -41,17 +47,32 @@ pub enum State {
         about: String,
         preview: TextureHandle,
     },
+    /// Waits for the password. Says whether one was tried already.
+    Locked {
+        tried: bool,
+    },
     Broken(String),
 }
 
 struct Answer {
     id: u64,
-    result: Result<(String, ColorImage)>,
+    /// Whether this is about a password that was just typed.
+    tried: bool,
+    result: Result<Found>,
+}
+
+struct Found {
+    about: String,
+    preview: ColorImage,
+    password: String,
 }
 
 pub struct List {
     pub items: Vec<Item>,
     next_id: u64,
+    /// Passwords that worked, since several files often have the same one. They are only kept
+    /// until the window closes.
+    passwords: Vec<String>,
     answers: (Sender<Answer>, Receiver<Answer>),
 }
 
@@ -60,6 +81,7 @@ impl Default for List {
         List {
             items: Vec::new(),
             next_id: 0,
+            passwords: Vec::new(),
             answers: channel(),
         }
     }
@@ -68,26 +90,22 @@ impl Default for List {
 impl List {
     /// Adds the files that fit the tool. Returns a sentence about those that do not.
     pub fn add(&mut self, ctx: &egui::Context, tool: Tool, paths: Vec<PathBuf>) -> Option<String> {
-        let kind = tool.takes();
         let (mut fitting, others): (Vec<PathBuf>, Vec<PathBuf>) = inside_folders(paths)
             .into_iter()
-            .partition(|path| Kind::of(path) == Some(kind));
+            .partition(|path| tool.accepts(path));
         sort_naturally(&mut fitting);
-        let mut note = match others.as_slice() {
-            [] => None,
-            [one] => Some(format!(
-                "{} was left out. {} only takes {}s.",
-                file_name(one),
-                tool.name(),
-                kind_name(kind)
-            )),
-            _ => Some(format!(
-                "{} files were left out. {} only takes {}s.",
-                others.len(),
-                tool.name(),
-                kind_name(kind)
-            )),
+        let what = match tool.takes() {
+            [Kind::Pdf] => "PDFs",
+            [Kind::Image] => "images",
+            _ => "PDFs and images",
         };
+        let left_out = match others.as_slice() {
+            [] => None,
+            [one] => Some(format!("{} was", file_name(one))),
+            _ => Some(format!("{} files were", others.len())),
+        };
+        let mut note =
+            left_out.map(|files| format!("{files} left out. {} only takes {what}.", tool.name()));
         if !tool.takes_many() && !fitting.is_empty() {
             if fitting.len() > 1 {
                 note = Some(format!("{} works on one PDF at a time.", tool.name()));
@@ -102,46 +120,102 @@ impl List {
             }
             let id = self.next_id;
             self.next_id += 1;
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
             self.items.push(Item {
                 id,
-                path: path.clone(),
-                size,
+                kind: Kind::of(&path).unwrap_or(Kind::Pdf),
+                size: std::fs::metadata(&path).map_or(0, |m| m.len()),
+                path,
+                password: String::new(),
+                typed: String::new(),
                 state: State::Reading,
             });
-            let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
-            READERS.spawn(move || {
-                let work = std::panic::AssertUnwindSafe(|| inspect(&path, kind));
-                let result = std::panic::catch_unwind(work)
-                    .unwrap_or_else(|_| Err("This file cannot be read.".to_owned()));
-                let _ = tx.send(Answer { id, result });
-                ctx.request_repaint();
-            });
+            self.read(ctx, self.items.len() - 1, false);
         }
         note
     }
 
+    /// Reads a file in the background, with the passwords that are known.
+    fn read(&mut self, ctx: &egui::Context, index: usize, tried: bool) {
+        let item = &mut self.items[index];
+        item.state = State::Reading;
+        let (id, path, kind) = (item.id, item.path.clone(), item.kind);
+        let mut passwords = vec![String::new()];
+        if tried {
+            passwords.push(item.typed.clone());
+        }
+        passwords.extend(self.passwords.iter().cloned());
+        let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
+        READERS.spawn(move || {
+            let work = std::panic::AssertUnwindSafe(|| inspect(&path, kind, &passwords));
+            let result = std::panic::catch_unwind(work)
+                .unwrap_or_else(|_| Err("This file cannot be read.".to_owned()));
+            let _ = tx.send(Answer { id, tried, result });
+            ctx.request_repaint();
+        });
+    }
+
     /// Takes in what the readers found out.
     pub fn update(&mut self, ctx: &egui::Context) {
-        while let Ok(Answer { id, result }) = self.answers.1.try_recv() {
+        while let Ok(Answer { id, tried, result }) = self.answers.1.try_recv() {
             let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
                 continue;
             };
+            let mut found_password = false;
             item.state = match result {
-                Ok((about, preview)) => {
-                    let options = egui::TextureOptions::LINEAR;
-                    State::Ready {
-                        about,
-                        preview: ctx.load_texture("preview", preview, options),
+                Ok(Found {
+                    about,
+                    preview,
+                    password,
+                }) => {
+                    if !password.is_empty() && !self.passwords.contains(&password) {
+                        self.passwords.push(password.clone());
+                        found_password = true;
                     }
+                    item.password = password;
+                    item.typed.clear();
+                    let options = egui::TextureOptions::LINEAR;
+                    let preview = ctx.load_texture("preview", preview, options);
+                    State::Ready { about, preview }
                 }
+                Err(error) if error == LOCKED => State::Locked { tried },
                 Err(error) => State::Broken(error),
             };
+            if found_password {
+                let locked = |i: &usize| matches!(self.items[*i].state, State::Locked { .. });
+                let others: Vec<usize> = (0..self.items.len()).filter(locked).collect();
+                for other in others {
+                    self.read(ctx, other, false);
+                }
+            }
         }
     }
 
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.items.iter().map(|item| item.path.clone()).collect()
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.items.iter().map(|item| item.path.as_path())
+    }
+
+    /// The files with their passwords, to start working on them.
+    pub fn inputs(&self) -> Vec<Input> {
+        let input = |item: &Item| Input {
+            path: item.path.clone(),
+            password: item.password.clone(),
+        };
+        self.items.iter().map(input).collect()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let ready = |item: &Item| matches!(item.state, State::Ready { .. });
+        !self.items.is_empty() && self.items.iter().all(ready)
+    }
+
+    pub fn has_locked(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item.state, State::Locked { .. }))
     }
 
     pub fn is_reading(&self) -> bool {
@@ -162,7 +236,7 @@ impl List {
         let count = self.items.len();
         let mut change = None;
         let mut dragged = None;
-        for (index, item) in self.items.iter().enumerate() {
+        for (index, item) in self.items.iter_mut().enumerate() {
             let (rect, response) = ui.allocate_exact_size(
                 vec2(ui.available_width(), ROW),
                 // Not for the keyboard, which has the arrow buttons.
@@ -219,6 +293,7 @@ impl List {
             Some(Change::Remove(index)) => {
                 self.items.remove(index);
             }
+            Some(Change::Try(index)) => self.read(&ui.ctx().clone(), index, true),
             None => {}
         }
     }
@@ -227,13 +302,15 @@ impl List {
 enum Change {
     Move(usize, usize),
     Remove(usize),
+    /// Try the password that was typed.
+    Try(usize),
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_row(
     ui: &mut egui::Ui,
     rect: Rect,
-    item: &Item,
+    item: &mut Item,
     tool: Tool,
     index: usize,
     count: usize,
@@ -268,7 +345,7 @@ fn draw_row(
         _ => None,
     };
     let place = Rect::from_center_size(pos2(left + 27.0, middle), vec2(54.0, 58.0));
-    thumbnail(ui, place, tool.takes(), preview);
+    thumbnail(ui, place, item.kind, preview);
     left += 70.0;
 
     let mut buttons = ui.new_child(
@@ -303,13 +380,37 @@ fn draw_row(
         );
     }
 
+    let locked = matches!(item.state, State::Locked { .. });
+    if locked {
+        buttons.add_space(6.0);
+        let mut try_it = theme::button(&mut buttons, "Unlock").clicked();
+        buttons.add_space(6.0);
+        let field = egui::TextEdit::singleline(&mut item.typed)
+            .password(true)
+            .hint_text("Password")
+            .margin(egui::Margin::symmetric(10, 7))
+            .desired_width(110.0);
+        let response = buttons.add(field);
+        let label = format!("Password of {name}");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::PasswordInput, true, &label));
+        try_it |= response.lost_focus() && buttons.input(|i| i.key_pressed(egui::Key::Enter));
+        if try_it && !item.typed.is_empty() {
+            *change = Some(Change::Try(index));
+        }
+    }
+
     let right = buttons.min_rect().left() - 10.0;
     let about = match &item.state {
         State::Reading => "Reading...".to_owned(),
-        State::Ready { about, .. } => format!("{about}, {}", size_label(item.size)),
+        State::Ready { about, .. } if item.password.is_empty() => {
+            format!("{about}, {}", size_label(item.size))
+        }
+        State::Ready { about, .. } => format!("{about}, {}, unlocked", size_label(item.size)),
+        State::Locked { tried: false } => "Locked with a password".to_owned(),
+        State::Locked { tried: true } => "This password does not fit".to_owned(),
         State::Broken(error) => error.clone(),
     };
-    let color = if broken {
+    let color = if broken || matches!(item.state, State::Locked { tried: true }) {
         theme::ALERT
     } else {
         theme::INK_SOFT
@@ -350,13 +451,6 @@ pub fn line(
     line.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).truncate());
 }
 
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Pdf => "PDF",
-        Kind::Image => "image",
-    }
-}
-
 /// Replaces folders by the files that are directly inside, as far as ConvertDesk knows them.
 pub fn inside_folders(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -374,17 +468,18 @@ pub fn inside_folders(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Finds out what to show about a file: "12 pages" or "4000 x 3000", and a preview.
-fn inspect(path: &Path, kind: Kind) -> Result<(String, ColorImage)> {
-    let (about, preview) = match kind {
+fn inspect(path: &Path, kind: Kind, passwords: &[String]) -> Result<Found> {
+    let (about, preview, password) = match kind {
         Kind::Pdf => {
-            let pages = Pages::open(path)?;
+            let (pages, password) = Pages::open_with_any(path, passwords)?;
             let count = pages.count();
             let about = if count == 1 {
                 "1 page".to_owned()
             } else {
                 format!("{count} pages")
             };
-            (about, pages.draw_small(0, PREVIEW as f32)?.into())
+            let preview = pages.draw_small(0, PREVIEW as f32)?.into();
+            (about, preview, password)
         }
         Kind::Image => {
             let picture = images::decode(&images::read(path)?)?;
@@ -396,10 +491,16 @@ fn inspect(path: &Path, kind: Kind) -> Result<(String, ColorImage)> {
             if (small.width() > small.height()) != (width > height) {
                 (width, height) = (height, width);
             }
-            (format!("{width} x {height} pixels"), small)
+            let about = format!("{width} x {height} pixels");
+            (about, small, String::new())
         }
     };
-    Ok((about, to_egui(&preview)))
+    let preview = to_egui(&preview);
+    Ok(Found {
+        about,
+        preview,
+        password,
+    })
 }
 
 pub fn to_egui(image: &DynamicImage) -> ColorImage {

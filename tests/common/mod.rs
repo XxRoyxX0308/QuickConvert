@@ -256,20 +256,56 @@ pub fn jpg_stream(image: &RgbImage) -> Stream {
     )
 }
 
-/// Locks a PDF, so that it asks for a password.
-pub fn lock(from: &Path, to: &Path, password: &str) {
+/// The ways of locking that are found in real files, from old to new.
+#[derive(Clone, Copy, Debug)]
+pub enum Lock {
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
+/// Locks a PDF, so that it asks for a password. The owner can also use "owner".
+pub fn lock(from: &Path, to: &Path, password: &str, kind: Lock) {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
     use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    use std::{collections::BTreeMap, sync::Arc};
     let mut doc = Document::load(from).unwrap();
     let id = Object::string_literal("0123456789abcdef");
     doc.trailer.set("ID", vec![id.clone(), id]);
-    let state = EncryptionState::try_from(EncryptionVersion::V2 {
-        document: &doc,
-        owner_password: "owner",
-        user_password: password,
-        key_length: 128,
-        permissions: Permissions::all(),
-    })
-    .unwrap();
+    let (owner_password, user_password) = ("owner", password);
+    let permissions = Permissions::PRINTABLE;
+    let filter = b"StdCF".to_vec();
+    let filters = |f: Arc<dyn CryptFilter>| BTreeMap::from([(filter.clone(), f)]);
+    let version = match kind {
+        Lock::Rc4 => EncryptionVersion::V2 {
+            document: &doc,
+            owner_password,
+            user_password,
+            key_length: 128,
+            permissions,
+        },
+        Lock::Aes128 => EncryptionVersion::V4 {
+            document: &doc,
+            encrypt_metadata: true,
+            crypt_filters: filters(Arc::new(Aes128CryptFilter)),
+            stream_filter: filter.clone(),
+            string_filter: filter.clone(),
+            owner_password,
+            user_password,
+            permissions,
+        },
+        Lock::Aes256 => EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: filters(Arc::new(Aes256CryptFilter)),
+            file_encryption_key: b"0123456789abcdef0123456789abcdef",
+            stream_filter: filter.clone(),
+            string_filter: filter.clone(),
+            owner_password,
+            user_password,
+            permissions,
+        },
+    };
+    let state = EncryptionState::try_from(version).unwrap();
     doc.encrypt(&state).unwrap();
     doc.save(to).unwrap();
 }

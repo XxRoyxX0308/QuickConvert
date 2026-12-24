@@ -1,4 +1,4 @@
-//! The six things ConvertDesk can do, and which files each of them takes.
+//! The things ConvertDesk can do, and which files each of them takes.
 
 use std::path::{Path, PathBuf};
 
@@ -42,21 +42,35 @@ impl Kind {
     }
 }
 
+/// "2 PDFs and 1 image"
+pub fn count_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
+    let kinds: Vec<Kind> = paths.into_iter().filter_map(Kind::of).collect();
+    let count = |kind| kinds.iter().filter(|&&k| k == kind).count();
+    let parts: Vec<String> = [Kind::Pdf, Kind::Image]
+        .into_iter()
+        .filter(|&kind| count(kind) > 0)
+        .map(|kind| kind.count(count(kind)))
+        .collect();
+    parts.join(" and ")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Merge,
-    Split,
+    EditPages,
     Compress,
+    Unlock,
     PdfToImages,
     ImagesToPdf,
     ConvertImages,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 7] = [
         Tool::Merge,
-        Tool::Split,
+        Tool::EditPages,
         Tool::Compress,
+        Tool::Unlock,
         Tool::PdfToImages,
         Tool::ImagesToPdf,
         Tool::ConvertImages,
@@ -65,8 +79,9 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Tool::Merge => "Merge PDF",
-            Tool::Split => "Split PDF",
+            Tool::EditPages => "Edit pages",
             Tool::Compress => "Compress PDF",
+            Tool::Unlock => "Unlock PDF",
             Tool::PdfToImages => "PDF to images",
             Tool::ImagesToPdf => "Images to PDF",
             Tool::ConvertImages => "Convert images",
@@ -75,25 +90,31 @@ impl Tool {
 
     pub fn about(self) -> &'static str {
         match self {
-            Tool::Merge => "Join several PDFs into one, in the order you like.",
-            Tool::Split => "Take out the pages you need, or save every page on its own.",
+            Tool::Merge => "Join PDFs and images into one PDF, in the order you like.",
+            Tool::EditPages => "Split a PDF, or turn, move and remove its pages.",
             Tool::Compress => "Make a PDF smaller, so it is easier to send.",
+            Tool::Unlock => "Save a copy that opens without the password.",
             Tool::PdfToImages => "Save every page as a JPG or PNG image.",
             Tool::ImagesToPdf => "Put photos and scans together in one PDF.",
             Tool::ConvertImages => "Turn WebP, PNG, TIFF and others into JPG or PNG.",
         }
     }
 
-    pub fn takes(self) -> Kind {
+    pub fn takes(self) -> &'static [Kind] {
         match self {
-            Tool::Merge | Tool::Split | Tool::Compress | Tool::PdfToImages => Kind::Pdf,
-            Tool::ImagesToPdf | Tool::ConvertImages => Kind::Image,
+            Tool::Merge => &[Kind::Pdf, Kind::Image],
+            Tool::EditPages | Tool::Compress | Tool::Unlock | Tool::PdfToImages => &[Kind::Pdf],
+            Tool::ImagesToPdf | Tool::ConvertImages => &[Kind::Image],
         }
     }
 
-    /// Split works on one file at a time, everything else on any number.
+    pub fn accepts(self, path: &Path) -> bool {
+        Kind::of(path).is_some_and(|kind| self.takes().contains(&kind))
+    }
+
+    /// Pages are edited in one file at a time, everything else works with any number.
     pub fn takes_many(self) -> bool {
-        self != Tool::Split
+        self != Tool::EditPages
     }
 
     /// Whether the order of the files changes the result.
@@ -140,6 +161,9 @@ mod tests {
         assert_eq!(Kind::of(Path::new("pdf")), None);
         assert_eq!(Kind::Pdf.count(1), "1 PDF");
         assert_eq!(Kind::Image.count(3), "3 images");
+        let files = ["a.png", "b.pdf", "c.txt", "d.pdf"].map(Path::new);
+        assert_eq!(count_files(files), "2 PDFs and 1 image");
+        assert!(Tool::Merge.accepts(files[0]) && !Tool::Unlock.accepts(files[0]));
     }
 
     #[test]

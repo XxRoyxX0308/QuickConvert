@@ -3,8 +3,9 @@
 use crate::compress::{Level, compress};
 use crate::images::{Format, decode, encode_jpg, read};
 use crate::output::{Output, file_name, size_label, stem};
-use crate::pdf::{self, Builder, Paper, Picture};
+use crate::pdf::{self, Builder, PageEdit, Paper, Picture};
 use crate::render::{Cache, Pages};
+use crate::tool::Kind;
 use crate::{Result, images};
 use rayon::prelude::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,13 +14,31 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, LazyLock};
 
+/// A file to work on.
+#[derive(Clone)]
+pub struct Input {
+    pub path: PathBuf,
+    /// Empty for files that have none.
+    pub password: String,
+}
+
+impl From<PathBuf> for Input {
+    fn from(path: PathBuf) -> Input {
+        let password = String::new();
+        Input { path, password }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Task {
+    /// Joins PDFs and images.
     Merge,
-    /// Takes out the pages with these numbers, counted from 0, into one PDF.
-    TakePages(Vec<usize>),
-    /// Saves every page as its own PDF.
-    EveryPage,
+    /// Makes one PDF with these pages.
+    EditPages(Vec<PageEdit>),
+    /// Makes one PDF for each of these pages.
+    EveryPage(Vec<PageEdit>),
+    /// Saves copies that open without a password.
+    Unlock,
     Compress(Level),
     /// The number is pixels per inch.
     PdfToImages(Format, u32),
@@ -100,63 +119,83 @@ static WORKERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 });
 
 /// Runs a task and saves the results in `folder`. If it fails, no new files are left.
-pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -> Result<Outcome> {
+pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> Result<Outcome> {
     let first = files.first().ok_or("There are no files.")?;
-    let name = stem(first);
+    let name = stem(&first.path);
     let mut output = Output::new(folder);
     let mut outcome = Outcome::default();
     let work = || match task {
         Task::Merge => merge(files, &name, &output, progress),
-        Task::TakePages(pages) => {
+        Task::EditPages(pages) => {
             progress.expect(2);
             let source = open(first)?;
             progress.step();
             progress.check()?;
             let mut builder = Builder::new();
             builder.add_pages(&source, pages);
-            output.save(
-                &format!("{name} {}", pages_label(pages)),
-                "pdf",
-                &builder.finish()?,
-            )
+            let what = if pages.len() == source.page_iter().count() {
+                "edited".to_owned()
+            } else {
+                pages_label(&pages.iter().map(|edit| edit.page).collect::<Vec<_>>())
+            };
+            output.save(&format!("{name} {what}"), "pdf", &builder.finish()?)
         }
-        Task::EveryPage => {
+        Task::EveryPage(pages) => {
             let source = open(first)?;
             let count = source.page_iter().count();
-            progress.expect(count);
+            progress.expect(pages.len());
             output = Output::in_new_folder(folder, &format!("{name} pages"))?;
-            (0..count).into_par_iter().try_for_each(|page| {
+            pages.par_iter().try_for_each(|edit| {
                 progress.check()?;
                 let mut builder = Builder::new();
-                builder.add_pages(&source, &[page]);
-                output.save(&page_name(&name, page, count), "pdf", &builder.finish()?)?;
+                builder.add_pages(&source, &[*edit]);
+                let name = page_name(&name, edit.page, count);
+                output.save(&name, "pdf", &builder.finish()?)?;
                 progress.step();
                 Ok(())
             })
+        }
+        Task::Unlock => {
+            progress.expect(files.len());
+            for file in files {
+                progress.check()?;
+                match pdf::unlock(open(file)?).map_err(|e| blame(file, e))? {
+                    Some(bytes) => {
+                        output.save(&format!("{} unlocked", stem(&file.path)), "pdf", &bytes)?
+                    }
+                    None => {
+                        let name = file_name(&file.path);
+                        outcome.notes.push(format!("{name} is not locked."));
+                    }
+                }
+                progress.step();
+            }
+            Ok(())
         }
         Task::Compress(level) => {
             let mut sizes = (0, 0);
             for (i, file) in files.iter().enumerate() {
                 progress.next_file(i, files.len());
-                let before = std::fs::metadata(file).map_or(0, |m| m.len());
+                let before = std::fs::metadata(&file.path).map_or(0, |m| m.len());
                 let bytes = compress(open(file)?, *level, progress).map_err(|e| blame(file, e))?;
                 let after = bytes.len() as u64;
                 // Less than 3% is not worth another file.
                 if after * 100 > before * 97 {
-                    let name = file_name(file);
+                    let name = file_name(&file.path);
                     outcome
                         .notes
                         .push(format!("{name} is already small ({}).", size_label(before)));
                     continue;
                 }
-                output.save(&format!("{} compressed", stem(file)), "pdf", &bytes)?;
+                output.save(&format!("{} compressed", stem(&file.path)), "pdf", &bytes)?;
                 sizes = (sizes.0 + before, sizes.1 + after);
             }
             outcome.sizes = (sizes.0 > 0).then_some(sizes);
             Ok(())
         }
         Task::PdfToImages(format, dpi) => {
-            let open = |file: &PathBuf| Pages::open(file).map_err(|e| blame(file, e));
+            let open =
+                |file: &Input| Pages::open(&file.path, &file.password).map_err(|e| blame(file, e));
             let sources = files.iter().map(open).collect::<Result<Vec<Pages>>>()?;
             let total: usize = sources.iter().map(Pages::count).sum();
             progress.expect(total);
@@ -164,7 +203,7 @@ pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -
                 output = Output::in_new_folder(folder, &format!("{name} images"))?;
             }
             for (file, source) in files.iter().zip(&sources) {
-                let (name, count) = (stem(file), source.count());
+                let (name, count) = (stem(&file.path), source.count());
                 (0..count)
                     .into_par_iter()
                     .try_for_each_init(Cache::new, |cache, page| {
@@ -189,11 +228,10 @@ pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -
         }
         Task::ImagesToPdf(paper, border) => {
             progress.expect(files.len() + 1);
-            let pack = |file: &PathBuf| {
+            let pack = |file: &Input| {
                 progress.check()?;
-                let picture = read(file).and_then(|bytes| Picture::pack(&bytes));
                 progress.step();
-                picture.map_err(|e| blame(file, e))
+                pack(file)
             };
             let pictures = files
                 .par_iter()
@@ -208,20 +246,20 @@ pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -
         Task::ConvertImages(format) => {
             progress.expect(files.len());
             let (same, others): (Vec<_>, Vec<_>) =
-                files.iter().partition(|file| format.matches(file));
+                files.iter().partition(|file| format.matches(&file.path));
             if !same.is_empty() {
                 let kind = format.ending().to_uppercase();
                 let what = match same.as_slice() {
-                    [file] => format!("{} is already a {kind}.", file_name(file)),
+                    [file] => format!("{} is already a {kind}.", file_name(&file.path)),
                     _ => format!("{} images are already {kind}.", same.len()),
                 };
                 outcome.notes.push(what);
             }
             others.into_par_iter().try_for_each(|file| {
                 progress.check()?;
-                let convert = || decode(&read(file)?)?.upright().encode(*format);
+                let convert = || decode(&read(&file.path)?)?.upright().encode(*format);
                 let bytes = convert().map_err(|e| blame(file, e))?;
-                output.save(&stem(file), format.ending(), &bytes)?;
+                output.save(&stem(&file.path), format.ending(), &bytes)?;
                 progress.step();
                 Ok(())
             })
@@ -234,6 +272,17 @@ pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -
     match result {
         Ok(()) => {
             outcome.files = output.finish();
+            let makes_pdfs = matches!(
+                task,
+                Task::Merge | Task::EditPages(_) | Task::EveryPage(_) | Task::Compress(_)
+            );
+            if makes_pdfs
+                && !outcome.files.is_empty()
+                && files.iter().any(|f| !f.password.is_empty())
+            {
+                let note = "What you saved opens without a password.";
+                outcome.notes.push(note.to_owned());
+            }
             Ok(outcome)
         }
         Err(error) => {
@@ -243,23 +292,46 @@ pub fn run(task: &Task, files: &[PathBuf], folder: &Path, progress: &Progress) -
     }
 }
 
-fn merge(files: &[PathBuf], name: &str, output: &Output, progress: &Progress) -> Result<()> {
+fn merge(files: &[Input], name: &str, output: &Output, progress: &Progress) -> Result<()> {
     progress.expect(files.len() + 1);
-    let mut builder = Builder::new();
-    for file in files {
+    let is_image = |file: &Input| Kind::of(&file.path) == Some(Kind::Image);
+    let pictures = files.par_iter().map(|file| {
         progress.check()?;
-        builder.add_file(&open(file)?, &stem(file));
+        is_image(file).then(|| pack(file)).transpose()
+    });
+    let pictures = pictures.collect::<Result<Vec<Option<Picture>>>>()?;
+    // Images get pages like those of the first PDF.
+    let first = files.iter().position(|file| !is_image(file));
+    let mut opened = first.map(|i| open(&files[i])).transpose()?;
+    let paper = opened.as_ref().map_or(Paper::A4, Paper::like);
+
+    let mut builder = Builder::new();
+    for (i, (file, picture)) in files.iter().zip(pictures).enumerate() {
+        progress.check()?;
+        let title = stem(&file.path);
+        match picture {
+            Some(picture) => builder.add_picture_file(picture, paper, &title),
+            None => {
+                let source = opened.take_if(|_| first == Some(i));
+                builder.add_file(&source.map_or_else(|| open(file), Ok)?, &title);
+            }
+        }
         progress.step();
     }
     output.save(&format!("{name} merged"), "pdf", &builder.finish()?)
 }
 
-fn open(file: &Path) -> Result<lopdf::Document> {
-    pdf::open(file).map_err(|error| blame(file, error))
+fn open(file: &Input) -> Result<lopdf::Document> {
+    pdf::open(&file.path, &file.password).map_err(|error| blame(file, error))
 }
 
-fn blame(file: &Path, error: String) -> String {
-    format!("{}: {error}", file_name(file))
+fn pack(file: &Input) -> Result<Picture> {
+    let picture = read(&file.path).and_then(|bytes| Picture::pack(&bytes));
+    picture.map_err(|error| blame(file, error))
+}
+
+fn blame(file: &Input, error: String) -> String {
+    format!("{}: {error}", file_name(&file.path))
 }
 
 /// "report page 007", with as many digits as the last page needs, so that names sort well.
@@ -342,7 +414,7 @@ pub struct Running {
 impl Running {
     pub fn start(
         task: Task,
-        files: Vec<PathBuf>,
+        files: Vec<Input>,
         folder: PathBuf,
         done: impl FnOnce() + Send + 'static,
     ) -> Running {

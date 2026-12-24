@@ -304,23 +304,13 @@ impl Space {
     }
 }
 
+/// Whichever way a picture is turned, it cannot be shown any bigger than this.
 fn largest_page(doc: &Document) -> (f32, f32) {
-    let mut largest = (1.0_f32, 1.0_f32);
-    for page in doc.page_iter() {
-        let sides = pdf::inherited(doc, page, b"MediaBox").and_then(|media| {
-            let sides = doc.dereference(&media).ok()?.1.as_array().ok()?;
-            let sides: Vec<f32> = sides
-                .iter()
-                .filter_map(|s| doc.dereference(s).ok()?.1.as_float().ok())
-                .collect();
-            <[f32; 4]>::try_from(sides).ok()
-        });
-        let [x1, y1, x2, y2] = sides.unwrap_or([0.0, 0.0, 612.0, 792.0]);
-        // Whichever way the picture is turned, it cannot be shown any bigger.
-        let side = (x2 - x1).abs().max((y2 - y1).abs());
-        largest = (largest.0.max(side), largest.1.max(side));
-    }
-    largest
+    let sides = doc
+        .page_iter()
+        .map(|page| pdf::page_sides(doc, page).unwrap_or((612.0, 792.0)));
+    let largest = sides.map(|(w, h)| w.max(h)).fold(1.0, f64::max) as f32;
+    (largest, largest)
 }
 
 /// How big every picture is shown, in points. If it is there more than once, the biggest counts.

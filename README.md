@@ -10,9 +10,10 @@ size limit.
 
 | Tool | What it does |
 | --- | --- |
-| Merge PDF | Joins several PDFs into one, in the order you like |
-| Split PDF | Takes out the pages you pick, or saves every page on its own |
+| Merge PDF | Joins PDFs and images into one PDF, in the order you like |
+| Edit pages | Splits a PDF, or turns, moves and removes its pages |
 | Compress PDF | Makes a PDF smaller by scaling down the images in it |
+| Unlock PDF | Saves a copy that opens without the password |
 | PDF to images | Saves every page as JPG or PNG |
 | Images to PDF | Puts photos and scans together in one PDF |
 | Convert images | Turns WebP, PNG, JPG, BMP, GIF and TIFF into JPG or PNG |
@@ -23,7 +24,11 @@ size limit.
   folder you choose. If a name is taken, the new file is called `name (2)`.
 - You can also drop files on the first screen and pick the tool afterwards.
 - Merging keeps links, form fields and bookmarks, and adds a bookmark for each file.
-- Pages that you leave out when splitting are really gone. Their text, images and
+  Images get a page of their own, as big as the pages of the first PDF.
+- Every tool opens locked PDFs if you type the password. It is never saved, and a
+  password that fits is tried on the other locked files too. What you save opens
+  without a password.
+- Pages that you leave out when editing are really gone. Their text, images and
   form entries are not hidden in the new file.
 - Compressing never touches text. A PDF without images hardly gets smaller, and
   then no new file is made.
@@ -33,7 +38,7 @@ size limit.
 
 ## What it cannot do
 
-- Open PDFs that ask for a password
+- Open locked PDFs if you do not know the password
 - Convert Word, Excel or PowerPoint files
 - Read HEIC photos
 
@@ -42,6 +47,7 @@ size limit.
 | Key | What it does |
 | --- | --- |
 | `Ctrl+O` | Add files |
+| `Enter` | Try the password |
 | `Shift` + click | Pick all pages up to this one |
 | `Esc` | Back to all tools |
 
@@ -68,16 +74,16 @@ screenshots. To see how long big files take:
 
 | File | Job |
 | --- | --- |
-| `tool.rs` | The six tools, and which files they take |
+| `tool.rs` | The seven tools, and which files they take |
 | `job.rs` | Runs a tool on files, with progress and cancelling |
-| `pdf.rs` | Takes pages out of PDFs and builds new ones |
+| `pdf.rs` | Takes pages out of PDFs, builds new ones, and removes passwords |
 | `compress.rs` | Makes PDFs smaller |
 | `render.rs` | PDF pages to images |
 | `images.rs` | Reading and writing images |
 | `output.rs` | Saving results without replacing anything |
 | `app.rs` | The window |
-| `files.rs` | The list of files |
-| `picker.rs` | Choosing pages |
+| `files.rs` | The list of files, and their passwords |
+| `editor.rs` | Choosing, turning, moving and removing pages |
 | `drawings.rs`, `theme.rs` | The drawings on the cards, and looks |
 
 PDFs are read and written with [lopdf](https://crates.io/crates/lopdf) and drawn with

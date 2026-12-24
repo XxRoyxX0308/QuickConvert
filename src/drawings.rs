@@ -89,17 +89,32 @@ impl Sheet {
     }
 }
 
-/// Shows what goes in and what comes out. Fits into 230 x 100 points.
-pub fn scene(painter: &Painter, tool: Tool, center: Pos2, strength: f32) {
-    let place = |sheet: Sheet, x: f32, y: f32| sheet.draw(painter, center + vec2(x, y), strength);
+/// Shows what goes in and what comes out. Is 230 x 100 points big, times `scale`.
+pub fn scene(painter: &Painter, tool: Tool, center: Pos2, scale: f32, strength: f32) {
+    let place = |sheet: Sheet, x: f32, y: f32| {
+        let size = sheet.size * scale;
+        Sheet { size, ..sheet }.draw(painter, center + vec2(x, y) * scale, strength);
+    };
+    let ink = theme::SHEET.lerp_to_gamma(theme::CARBON, strength);
+    let badge = |icon: &str, x: f32, y: f32| {
+        let center = center + vec2(x, y) * scale;
+        painter.circle(
+            center,
+            17.0 * scale,
+            ink,
+            Stroke::new(3.0 * scale, theme::SHEET),
+        );
+        let font = regular(20.0 * scale);
+        painter.text(center, Align2::CENTER_CENTER, icon, font, theme::SHEET);
+    };
     match tool {
         Tool::Merge => {
             place(pdf(60.0), -88.0, -12.0);
-            place(pdf(60.0), -70.0, 0.0);
+            place(picture(60.0, "JPG"), -70.0, 0.0);
             place(pdf(60.0), -52.0, 12.0);
             place(pdf(84.0), 70.0, 0.0);
         }
-        Tool::Split => {
+        Tool::EditPages => {
             place(pdf(84.0), -70.0, 0.0);
             place(pdf(52.0), 46.0, -18.0);
             place(pdf(52.0), 94.0, -18.0);
@@ -108,6 +123,12 @@ pub fn scene(painter: &Painter, tool: Tool, center: Pos2, strength: f32) {
         Tool::Compress => {
             place(pdf(92.0), -66.0, 0.0);
             place(pdf(50.0), 60.0, 0.0);
+        }
+        Tool::Unlock => {
+            place(pdf(84.0), -68.0, 0.0);
+            badge(egui_phosphor::regular::LOCK_SIMPLE, -40.0, 28.0);
+            place(pdf(84.0), 64.0, 0.0);
+            badge(egui_phosphor::regular::LOCK_SIMPLE_OPEN, 92.0, 28.0);
         }
         Tool::PdfToImages => {
             place(pdf(84.0), -66.0, 0.0);
@@ -124,13 +145,10 @@ pub fn scene(painter: &Painter, tool: Tool, center: Pos2, strength: f32) {
             place(picture(76.0, "JPG"), 64.0, 0.0);
         }
     }
-    let ink = theme::SHEET.lerp_to_gamma(theme::CARBON, strength);
-    let (start, end) = (center + vec2(-13.0, 0.0), center + vec2(15.0, 0.0));
-    painter.line_segment([start, end], Stroke::new(2.5, ink));
-    painter.line(
-        vec![end + vec2(-7.0, -7.0), end, end + vec2(-7.0, 7.0)],
-        Stroke::new(2.5, ink),
-    );
+    let at = |x: f32, y: f32| center + vec2(x, y) * scale;
+    let stroke = Stroke::new(2.5 * scale, ink);
+    painter.line_segment([at(-13.0, 0.0), at(15.0, 0.0)], stroke);
+    painter.line(vec![at(8.0, -7.0), at(15.0, 0.0), at(8.0, 7.0)], stroke);
 }
 
 /// A dashed frame that files can be dropped into.

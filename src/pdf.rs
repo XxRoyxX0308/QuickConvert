@@ -8,7 +8,8 @@ use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, RgbImage};
 use lopdf::content::Content;
 use lopdf::{
-    Dictionary, Document, Object, ObjectId, Stream, decode_text_string, dictionary, text_string,
+    Dictionary, Document, LoadOptions, Object, ObjectId, Stream, decode_text_string, dictionary,
+    text_string,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,9 +17,15 @@ use std::path::Path;
 /// Deeper than any real bookmark list or form. Broken files can contain circles.
 const MAX_DEPTH: usize = 40;
 
-pub fn open(path: &Path) -> Result<Document> {
+/// Opens a PDF. The password is empty for files that have none.
+pub fn open(path: &Path, password: &str) -> Result<Document> {
     let bytes = images::read(path)?;
-    let doc = Document::load_mem(&bytes).map_err(|_| render::DAMAGED.to_owned())?;
+    let options = LoadOptions::with_password(password);
+    let doc = Document::load_mem_with_options(&bytes, options).map_err(|error| match error {
+        lopdf::Error::InvalidPassword => render::LOCKED,
+        lopdf::Error::Decryption(_) => render::UNKNOWN_LOCK,
+        _ => render::DAMAGED,
+    })?;
     if doc.trailer.has(b"Encrypt") {
         return Err(render::LOCKED.to_owned());
     }
@@ -28,6 +35,16 @@ pub fn open(path: &Path) -> Result<Document> {
     Ok(doc)
 }
 
+/// The same PDF without its password. `None` if it was not protected at all.
+pub fn unlock(mut doc: Document) -> Result<Option<Vec<u8>>> {
+    if !doc.was_encrypted() {
+        return Ok(None);
+    }
+    // The description of the protection is still there, but nothing uses it any more.
+    doc.prune_objects();
+    save(doc).map(Some)
+}
+
 pub fn save(mut doc: Document) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     doc.save_modern(&mut bytes)
@@ -35,12 +52,49 @@ pub fn save(mut doc: Document) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Paper {
     /// A page with the shape of the picture.
     Picture,
     A4,
     Letter,
+    /// The short and the long side in points.
+    Sides(f64, f64),
+}
+
+impl Paper {
+    /// Paper like the first page of a PDF.
+    pub fn like(doc: &Document) -> Paper {
+        let sides = doc
+            .page_iter()
+            .next()
+            .and_then(|page| page_sides(doc, page));
+        match sides {
+            Some((w, h)) if w.min(h) >= 72.0 => Paper::Sides(w.min(h), w.max(h)),
+            _ => Paper::A4,
+        }
+    }
+}
+
+/// Width and height of a page in points, before it is turned.
+pub fn page_sides(doc: &Document, page: ObjectId) -> Option<(f64, f64)> {
+    let area = inherited(doc, page, b"CropBox").or_else(|| inherited(doc, page, b"MediaBox"))?;
+    let corners = doc.dereference(&area).ok()?.1.as_array().ok()?;
+    let corners: Vec<f64> = corners
+        .iter()
+        .filter_map(|c| doc.dereference(c).ok()?.1.as_float_f64().ok())
+        .collect();
+    let [x1, y1, x2, y2] = corners.try_into().ok()?;
+    Some(((x2 - x1).abs(), (y2 - y1).abs()))
+}
+
+/// A page for the new PDF.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PageEdit {
+    /// Its number in the original, counted from 0.
+    pub page: usize,
+    /// How far to turn it clockwise: 0, 90, 180 or 270 degrees.
+    pub turn: u16,
 }
 
 /// A picture that is packed for a PDF.
@@ -152,38 +206,11 @@ impl Builder {
 
     /// Adds a whole PDF, with a bookmark called `title` that holds the bookmarks of the file.
     pub fn add_file(&mut self, source: &Document, title: &str) {
-        let pages: Vec<ObjectId> = source.page_iter().collect();
-        let mut copier = Copier::new(source, &mut self.doc);
+        let pages: Vec<(ObjectId, u16)> = source.page_iter().map(|page| (page, 0)).collect();
         let start = self.pages.len();
-        for &page in &pages {
-            copier
-                .ids
-                .entry(page)
-                .or_insert_with(|| copier.target.new_object_id());
-        }
-        copy_pages(&mut copier, &pages, self.page_tree, false, &mut self.pages);
-
-        if let Some(first) = self.pages.get(start) {
-            let place = vec![
-                first.clone(),
-                "XYZ".into(),
-                Object::Null,
-                Object::Null,
-                Object::Null,
-            ];
-            let bookmark = copier.target.add_object(dictionary! {
-                "Title" => text_string(title),
-                "Dest" => place,
-            });
-            let outlines = source
-                .catalog()
-                .and_then(|c| c.get_deref(b"Outlines", source));
-            if let Ok(outlines) = outlines.and_then(Object::as_dict) {
-                let children = copier.bookmarks(outlines, &mut HashSet::new(), 0);
-                link_bookmarks(copier.target, bookmark, &children);
-            }
-            self.bookmarks.push(bookmark);
-        }
+        let mut copier = Copier::new(source, &mut self.doc, &pages);
+        copy_pages(&mut copier, &pages, self.page_tree, &mut self.pages);
+        let children = copier.all_bookmarks();
         copy_extras(
             copier,
             &pages,
@@ -192,30 +219,31 @@ impl Builder {
             &mut self.field_names,
             &mut self.layers,
         );
+        self.add_bookmark(title, start, &children);
     }
 
-    /// Adds some pages of a PDF. `chosen` counts from 0.
-    pub fn add_pages(&mut self, source: &Document, chosen: &[usize]) {
+    /// Adds some pages of a PDF, in the given order.
+    pub fn add_pages(&mut self, source: &Document, chosen: &[PageEdit]) {
         let all: Vec<ObjectId> = source.page_iter().collect();
-        let pages: Vec<ObjectId> = chosen.iter().filter_map(|&i| all.get(i).copied()).collect();
-        let mut copier = Copier::new(source, &mut self.doc);
-        for &page in &pages {
-            copier
-                .ids
-                .entry(page)
-                .or_insert_with(|| copier.target.new_object_id());
-        }
+        let pages: Vec<(ObjectId, u16)> = chosen
+            .iter()
+            .filter_map(|edit| Some((*all.get(edit.page)?, edit.turn)))
+            .collect();
+        let mut copier = Copier::new(source, &mut self.doc, &pages);
         // Links, forms and notes can lead to other pages. Those must not come along.
-        let shown: HashSet<ObjectId> = pages.iter().flat_map(|&p| annotations(source, p)).collect();
-        for &page in all.iter().filter(|page| !pages.contains(page)) {
+        let shown = shown_on(source, &pages);
+        for &page in all.iter().filter(|page| !copier.ids.contains_key(page)) {
             copier.gone.insert(page);
             let hidden = annotations(source, page)
                 .into_iter()
                 .filter(|id| !shown.contains(id));
             copier.gone.extend(hidden);
         }
-        let lean = pages.len() < all.len();
-        copy_pages(&mut copier, &pages, self.page_tree, lean, &mut self.pages);
+        copy_pages(&mut copier, &pages, self.page_tree, &mut self.pages);
+        // A single page does not need any.
+        if pages.len() > 1 {
+            self.bookmarks.extend(copier.all_bookmarks());
+        }
         if let Ok(info) = source.trailer.get(b"Info").and_then(Object::as_reference) {
             let info = copier.reference(info);
             copier.target.trailer.set("Info", info);
@@ -228,6 +256,26 @@ impl Builder {
             &mut self.field_names,
             &mut self.layers,
         );
+    }
+
+    /// Adds a bookmark for the page at `index`, with others below it.
+    fn add_bookmark(&mut self, title: &str, index: usize, children: &[ObjectId]) {
+        let Some(page) = self.pages.get(index).cloned() else {
+            return;
+        };
+        let place = vec![page, "XYZ".into(), Object::Null, Object::Null, Object::Null];
+        let bookmark = self.doc.add_object(dictionary! {
+            "Title" => text_string(title),
+            "Dest" => place,
+        });
+        link_bookmarks(&mut self.doc, bookmark, children);
+        self.bookmarks.push(bookmark);
+    }
+
+    /// Adds a page with one picture on it, and a bookmark called `title`.
+    pub fn add_picture_file(&mut self, picture: Picture, paper: Paper, title: &str) {
+        self.add_picture(picture, paper, false);
+        self.add_bookmark(title, self.pages.len() - 1, &[]);
     }
 
     /// Adds a page with one picture on it.
@@ -268,6 +316,7 @@ impl Builder {
             Paper::Picture => None,
             Paper::A4 => Some(turned(595.0, 842.0)),
             Paper::Letter => Some(turned(612.0, 792.0)),
+            Paper::Sides(short, long) => Some(turned(short, long)),
         };
         let (room_w, room_h) = paper.map_or((842.0, 842.0), |(w, h)| {
             (w - 2.0 * border, h - 2.0 * border)
@@ -359,11 +408,20 @@ struct Copier<'a> {
 }
 
 impl<'a> Copier<'a> {
-    fn new(source: &'a Document, target: &'a mut Document) -> Copier<'a> {
+    /// Starts with the pages, so that everything that leads to them finds their new number.
+    fn new(
+        source: &'a Document,
+        target: &'a mut Document,
+        pages: &[(ObjectId, u16)],
+    ) -> Copier<'a> {
+        let mut ids = HashMap::new();
+        for &(page, _) in pages {
+            ids.entry(page).or_insert_with(|| target.new_object_id());
+        }
         Copier {
             source,
             target,
-            ids: HashMap::new(),
+            ids,
             gone: HashSet::new(),
             places: named_places(source),
             queue: Vec::new(),
@@ -443,6 +501,18 @@ impl<'a> Copier<'a> {
         named.map_or(Object::Null, |place| self.copy(&place))
     }
 
+    /// Copies the bookmarks of the document, except those that lead to pages that are left out.
+    fn all_bookmarks(&mut self) -> Vec<ObjectId> {
+        let source = self.source;
+        let outlines = source
+            .catalog()
+            .and_then(|c| c.get_deref(b"Outlines", source));
+        match outlines.and_then(Object::as_dict) {
+            Ok(outlines) => self.bookmarks(outlines, &mut HashSet::new(), 0),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Copies one level of bookmarks and everything below it.
     fn bookmarks(
         &mut self,
@@ -457,24 +527,48 @@ impl<'a> Copier<'a> {
             && seen.insert(id)
             && let Ok(item) = self.source.get_dictionary(id)
         {
+            next = item.get(b"Next").and_then(Object::as_reference);
+            let children = self.bookmarks(item, seen, depth + 1);
+            let leads_nowhere = !self.gone.is_empty() && !self.leads_to_page(item);
+            if leads_nowhere && children.is_empty() {
+                continue;
+            }
             let mut copy = Dictionary::new();
             for key in ["Title", "C", "F", "Dest", "A"] {
                 if let Ok(value) = item.get(key.as_bytes()) {
-                    let value = if key == "Dest" {
-                        self.place(value)
-                    } else {
-                        self.copy(value)
+                    let value = match key {
+                        "Dest" | "A" if leads_nowhere => continue,
+                        "Dest" => self.place(value),
+                        _ => self.copy(value),
                     };
                     copy.set(key, value);
                 }
             }
             let copy = self.target.add_object(copy);
-            let children = self.bookmarks(item, seen, depth + 1);
             link_bookmarks(self.target, copy, &children);
             copies.push(copy);
-            next = item.get(b"Next").and_then(Object::as_reference);
         }
         copies
+    }
+
+    /// Whether a bookmark leads to a page that is copied, or out of the document.
+    fn leads_to_page(&self, item: &Dictionary) -> bool {
+        let action = item.get_deref(b"A", self.source).and_then(Object::as_dict);
+        let place = match (item.get(b"Dest"), action) {
+            (Ok(place), _) => place,
+            (_, Ok(action)) => match action.get(b"D") {
+                Ok(place) => place,
+                Err(_) => return true,
+            },
+            _ => return false,
+        };
+        let place = match self.source.dereference(place) {
+            Ok((_, Object::String(name, _) | Object::Name(name))) => self.places.get(name),
+            Ok((_, place)) => Some(place),
+            Err(_) => None,
+        };
+        let page = place.and_then(|place| place.as_array().ok()?.first()?.as_reference().ok());
+        page.is_some_and(|page| self.ids.contains_key(&page))
     }
 
     /// Copies everything that was only mentioned so far.
@@ -488,17 +582,17 @@ impl<'a> Copier<'a> {
     }
 }
 
-/// With `lean`, pictures that a page has access to but does not show are left out.
 fn copy_pages(
     copier: &mut Copier,
-    pages: &[ObjectId],
+    pages: &[(ObjectId, u16)],
     page_tree: ObjectId,
-    lean: bool,
     copies: &mut Vec<Object>,
 ) {
     let source = copier.source;
+    // Pages that are left out can have pictures that all pages have access to.
+    let lean = !copier.gone.is_empty();
     let mut used = HashSet::new();
-    for &page in pages {
+    for &(page, turn) in pages {
         let Ok(dict) = source.get_dictionary(page) else {
             continue;
         };
@@ -510,6 +604,11 @@ fn copy_pages(
         }
         if !dict.has(b"MediaBox") {
             dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        }
+        if turn != 0 {
+            let before = dict.get_deref(b"Rotate", source).and_then(Object::as_float);
+            let turn = before.unwrap_or(0.0) as i64 + turn as i64;
+            dict.set("Rotate", turn.rem_euclid(360));
         }
         if lean && let Some(resources) = lean_resources(source, page, &dict) {
             dict.set("Resources", resources);
@@ -532,7 +631,7 @@ fn copy_pages(
 /// Copies the form and the layers, then everything that is still missing.
 fn copy_extras(
     mut copier: Copier,
-    pages: &[ObjectId],
+    pages: &[(ObjectId, u16)],
     form: &mut Dictionary,
     fields: &mut Vec<Object>,
     field_names: &mut HashSet<String>,
@@ -548,7 +647,7 @@ fn copy_extras(
     let catalog = source.catalog().cloned().unwrap_or_default();
     let mut added = Vec::new();
     if let Some(old) = entry(&catalog, b"AcroForm") {
-        let shown: HashSet<ObjectId> = pages.iter().flat_map(|&p| annotations(source, p)).collect();
+        let shown = shown_on(source, pages);
         let roots = references(source, old.get(b"Fields").ok());
         let mut seen = HashSet::new();
         for root in roots {
@@ -654,6 +753,12 @@ fn references(doc: &Document, list: Option<&Object>) -> Vec<ObjectId> {
         .flatten()
         .filter_map(|item| item.as_reference().ok())
         .collect()
+}
+
+/// Everything that sits on one of the pages.
+fn shown_on(doc: &Document, pages: &[(ObjectId, u16)]) -> HashSet<ObjectId> {
+    let on_page = |&(page, _): &(ObjectId, u16)| annotations(doc, page);
+    pages.iter().flat_map(on_page).collect()
 }
 
 /// Links, form fields and notes on a page.

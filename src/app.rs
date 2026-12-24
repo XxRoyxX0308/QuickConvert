@@ -2,14 +2,14 @@
 
 use crate::compress::Level;
 use crate::drawings::{self, scene};
+use crate::editor::Editor;
 use crate::files::{List, inside_folders, line};
 use crate::images::Format;
 use crate::job::{Outcome, Running, Task};
 use crate::output::{file_name, size_label};
 use crate::pdf::Paper;
-use crate::picker::Picker;
 use crate::theme::{self, bold, regular};
-use crate::tool::{Kind, Tool};
+use crate::tool::{Kind, Tool, count_files};
 use eframe::egui::{
     self, Align, Align2, Frame, Key, Layout, Margin, Modifiers, Rect, Role, Sense, Stroke,
     StrokeKind, UiBuilder, WidgetInfo, pos2, vec2,
@@ -49,7 +49,8 @@ pub struct ConvertDesk {
     /// Files that were dropped on the first screen, before choosing a tool.
     waiting: Vec<PathBuf>,
     list: List,
-    picker: Option<Picker>,
+    /// Shows the pages once the file is open, if the tool is about pages.
+    editor: Option<Editor>,
     settings: Settings,
     /// Where to save, if not next to the original.
     folder: Option<PathBuf>,
@@ -69,7 +70,7 @@ impl ConvertDesk {
             tool: None,
             waiting: Vec::new(),
             list: List::default(),
-            picker: None,
+            editor: None,
             settings: Settings {
                 every_page: false,
                 level: Level::Balanced,
@@ -114,23 +115,20 @@ impl ConvertDesk {
         }
         self.error = None;
         self.note = self.list.add(&self.ctx, tool, paths);
-        if tool == Tool::Split {
-            self.picker = self
-                .list
-                .items
-                .first()
-                .map(|item| Picker::open(&self.ctx, item.path.clone()));
+        if tool == Tool::EditPages && self.list.is_reading() {
+            self.editor = None;
         }
     }
 
     /// Whether nothing is happening in the background.
     pub fn is_idle(&self) -> bool {
+        let pages_missing = self.tool == Some(Tool::EditPages) && self.list.is_ready();
         !self.list.is_reading()
             && !matches!(self.stage, Stage::Working(_))
             && self
-                .picker
+                .editor
                 .as_ref()
-                .is_none_or(|p| !p.is_drawing() && p.count() > 0 || self.list.has_broken())
+                .map_or(!pages_missing, |e| !e.is_busy())
     }
 
     pub fn list(&self) -> &List {
@@ -149,8 +147,8 @@ impl ConvertDesk {
     }
 
     fn clear(&mut self) {
-        self.list = List::default();
-        self.picker = None;
+        self.list.clear();
+        self.editor = None;
         self.stage = Stage::Files;
         self.note = None;
         self.error = None;
@@ -159,7 +157,7 @@ impl ConvertDesk {
     /// Back to the first screen. Files that were not used yet come along.
     fn go_back(&mut self) {
         let unused = if matches!(self.stage, Stage::Files) {
-            self.list.paths()
+            self.list.paths().map(PathBuf::from).collect()
         } else {
             Vec::new()
         };
@@ -169,18 +167,25 @@ impl ConvertDesk {
     }
 
     fn pick_files(&mut self) {
-        let Some(tool) = self.tool else { return };
         if std::mem::replace(&mut self.dialog_open, true) {
             return;
         }
+        let kinds = self.tool.map_or(&[Kind::Pdf, Kind::Image][..], Tool::takes);
+        let many = self.tool.is_none_or(Tool::takes_many);
         let (tx, ctx) = (self.messages.0.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let name = match tool.takes() {
-                Kind::Pdf => "PDF",
-                Kind::Image => "Images",
+            let name = match kinds {
+                [Kind::Pdf] => "PDF",
+                [Kind::Image] => "Images",
+                _ => "PDFs and images",
             };
-            let dialog = rfd::FileDialog::new().add_filter(name, tool.takes().types());
-            let files = if tool.takes_many() {
+            let types: Vec<&str> = kinds
+                .iter()
+                .flat_map(|kind| kind.types())
+                .copied()
+                .collect();
+            let dialog = rfd::FileDialog::new().add_filter(name, &types);
+            let files = if many {
                 dialog.pick_files()
             } else {
                 dialog.pick_file().map(|file| vec![file])
@@ -214,10 +219,15 @@ impl ConvertDesk {
         let s = &self.settings;
         match tool {
             Tool::Merge => Task::Merge,
-            Tool::Split if s.every_page => Task::EveryPage,
-            Tool::Split => {
-                Task::TakePages(self.picker.as_ref().map(Picker::chosen).unwrap_or_default())
+            Tool::EditPages => {
+                let pages = self.editor.as_ref().map(Editor::result).unwrap_or_default();
+                if s.every_page {
+                    Task::EveryPage(pages)
+                } else {
+                    Task::EditPages(pages)
+                }
             }
+            Tool::Unlock => Task::Unlock,
             Tool::Compress => Task::Compress(s.level),
             Tool::PdfToImages => Task::PdfToImages(s.page_format, s.dpi),
             Tool::ImagesToPdf => Task::ImagesToPdf(s.paper, s.border),
@@ -233,7 +243,7 @@ impl ConvertDesk {
         let done = move || ctx.request_repaint();
         self.stage = Stage::Working(Running::start(
             self.task(tool),
-            self.list.paths(),
+            self.list.inputs(),
             folder,
             done,
         ));
@@ -271,8 +281,11 @@ impl ConvertDesk {
 
     fn update(&mut self, ui: &egui::Ui) {
         self.list.update(&self.ctx);
-        if let Some(picker) = &mut self.picker {
-            picker.update(&self.ctx);
+        if let Some(editor) = &mut self.editor {
+            editor.update(&self.ctx);
+        } else if self.tool == Some(Tool::EditPages) && self.list.is_ready() {
+            let file = self.list.inputs().pop();
+            self.editor = file.map(|file| Editor::open(&self.ctx, file));
         }
         while let Ok(message) = self.messages.1.try_recv() {
             self.dialog_open = false;
@@ -319,7 +332,7 @@ impl ConvertDesk {
 
     fn first_screen(&mut self, ui: &mut egui::Ui) {
         let area = ui.max_rect();
-        let width = (area.width() - 72.0).min(1080.0);
+        let width = (area.width() - 72.0).min(1200.0);
         let left = area.center().x - width / 2.0;
         let bar = Rect::from_min_size(pos2(left, area.top() + 30.0), vec2(width, 44.0));
         let mut header = ui.new_child(
@@ -329,7 +342,10 @@ impl ConvertDesk {
         );
         let title = match self.waiting.len() {
             0 => "What do you want to do?".to_owned(),
-            _ => format!("{} ready. Now pick a tool.", self.waiting_label()),
+            _ => {
+                let files = count_files(self.waiting.iter().map(PathBuf::as_path));
+                format!("{files} ready. Now pick a tool.")
+            }
         };
         header.label(egui::RichText::new(title).font(bold(27.0)));
         if !self.waiting.is_empty() {
@@ -344,22 +360,25 @@ impl ConvertDesk {
         let top = bar.bottom() + 20.0;
         let footer = area.bottom() - 46.0;
         let card = vec2(
-            (width - 2.0 * GAP) / 3.0,
+            (width - 3.0 * GAP) / 4.0,
             ((footer - top - GAP) / 2.0 - 6.0).clamp(210.0, 270.0),
         );
-        for (i, tool) in Tool::ALL.into_iter().enumerate() {
-            let (column, row) = ((i % 3) as f32, (i / 3) as f32);
+        let place = |i: usize| {
+            let (column, row) = ((i % 4) as f32, (i / 4) as f32);
             let corner = pos2(left + column * (card.x + GAP), top + row * (card.y + GAP));
-            let usable = self.waiting.is_empty()
-                || self
-                    .waiting
-                    .iter()
-                    .any(|path| Kind::of(path) == Some(tool.takes()));
+            Rect::from_min_size(corner, card)
+        };
+        for (i, tool) in Tool::ALL.into_iter().enumerate() {
+            let usable =
+                self.waiting.is_empty() || self.waiting.iter().any(|path| tool.accepts(path));
             ui.add_enabled_ui(usable, |ui| {
-                if draw_card(ui, Rect::from_min_size(corner, card), tool).clicked() {
+                if draw_card(ui, place(i), tool).clicked() {
                     self.open(tool);
                 }
             });
+        }
+        if draw_drop_card(ui, place(Tool::ALL.len())).clicked() {
+            self.pick_files();
         }
         let (text, color) = match &self.note {
             Some(note) => (note.clone(), theme::ALERT),
@@ -373,22 +392,6 @@ impl ConvertDesk {
         };
         let place = pos2(left, footer + 16.0);
         line(ui, place, width, &text, regular(14.0), color);
-    }
-
-    /// "2 PDFs and 1 image"
-    fn waiting_label(&self) -> String {
-        let count = |kind: Kind| {
-            self.waiting
-                .iter()
-                .filter(|p| Kind::of(p) == Some(kind))
-                .count()
-        };
-        let parts: Vec<String> = [Kind::Pdf, Kind::Image]
-            .into_iter()
-            .filter(|&kind| count(kind) > 0)
-            .map(|kind| kind.count(count(kind)))
-            .collect();
-        parts.join(" and ")
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, tool: Tool) {
@@ -413,7 +416,8 @@ impl ConvertDesk {
             .show(ui, |ui| {
                 let area = ui.max_rect();
                 drawings::drop_frame(ui.painter(), area, theme::INK_SOFT);
-                scene(ui.painter(), tool, area.center() - vec2(0.0, 118.0), 1.0);
+                let place = area.center() - vec2(0.0, 118.0);
+                scene(ui.painter(), tool, place, 1.0, 1.0);
                 let middle = Rect::from_center_size(
                     area.center() + vec2(0.0, 70.0),
                     vec2(area.width() - 60.0, 230.0),
@@ -424,9 +428,10 @@ impl ConvertDesk {
                         .layout(Layout::top_down(Align::Center)),
                 );
                 let (title, action) = match (tool.takes(), tool.takes_many()) {
-                    (Kind::Pdf, true) => ("Drop your PDFs here", "Choose PDFs"),
-                    (Kind::Pdf, false) => ("Drop your PDF here", "Choose a PDF"),
-                    (Kind::Image, _) => ("Drop your images here", "Choose images"),
+                    ([Kind::Pdf], true) => ("Drop your PDFs here", "Choose PDFs"),
+                    ([Kind::Pdf], false) => ("Drop your PDF here", "Choose a PDF"),
+                    ([Kind::Image], _) => ("Drop your images here", "Choose images"),
+                    _ => ("Drop your PDFs and images here", "Choose files"),
                 };
                 ui.label(egui::RichText::new(title).font(bold(23.0)));
                 ui.label(theme::soft(tool.about()));
@@ -466,13 +471,14 @@ impl ConvertDesk {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let text = match (tool, self.list.items.as_slice()) {
-                        (Tool::Split, [file]) => file_name(&file.path),
-                        (_, items) => tool.takes().count(items.len()),
+                        (Tool::EditPages, [file]) => file_name(&file.path),
+                        _ => count_files(self.list.paths()),
                     };
                     let more = match (tool.takes(), tool.takes_many()) {
                         (_, false) => "Choose another PDF",
-                        (Kind::Pdf, _) => "Add PDFs",
-                        (Kind::Image, _) => "Add images",
+                        ([Kind::Pdf], _) => "Add PDFs",
+                        ([Kind::Image], _) => "Add images",
+                        _ => "Add files",
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::button(ui, &format!("{}  {more}", icon::PLUS)).clicked() {
@@ -494,10 +500,8 @@ impl ConvertDesk {
                     theme::alert(ui, error);
                 }
                 ui.add_space(4.0);
-                match &mut self.picker {
-                    Some(picker) if !self.list.has_broken() => {
-                        picker.draw(ui, !self.settings.every_page)
-                    }
+                match &mut self.editor {
+                    Some(editor) => editor.draw(ui),
                     _ => {
                         egui::ScrollArea::vertical()
                             .auto_shrink(false)
@@ -519,34 +523,35 @@ impl ConvertDesk {
             Tool::Merge => {
                 ui.label(theme::strong("Order"));
                 ui.label(theme::soft(
-                    "The PDFs are joined from top to bottom. Drag them to change the order.",
+                    "The files are joined from top to bottom. Drag them to change the order.",
                 ));
                 ui.add_space(4.0);
                 ui.label(theme::soft(
-                    "Each file gets a bookmark, so it is easy to find again.",
+                    "Images get a page of their own. Each file gets a bookmark, so it is easy to find again.",
                 ));
             }
-            Tool::Split => {
-                pick(
-                    ui,
-                    &mut s.every_page,
-                    false,
-                    "Pick pages",
-                    "Makes one PDF with the pages you click.",
-                );
-                pick(
-                    ui,
-                    &mut s.every_page,
-                    true,
-                    "Every page",
-                    "Makes a new folder with one PDF for each page.",
-                );
-                if let Some(picker) = &mut self.picker
-                    && !s.every_page
-                {
-                    ui.add_space(8.0);
-                    picker.draw_field(ui);
+            Tool::EditPages => {
+                ui.label(theme::soft(
+                    "Click the pages you want to keep. Drag pages to move them.",
+                ));
+                if let Some(editor) = &mut self.editor {
+                    ui.add_space(2.0);
+                    editor.draw_options(ui);
                 }
+                ui.add_space(4.0);
+                ui.label(theme::strong("Save as"));
+                let every = &mut s.every_page;
+                pick(ui, every, false, "One PDF", "With all pages you keep.");
+                pick(ui, every, true, "One PDF per page", "In a new folder.");
+            }
+            Tool::Unlock => {
+                ui.label(theme::soft(
+                    "Type the password next to each file. The copy opens without it.",
+                ));
+                ui.add_space(4.0);
+                ui.label(theme::soft(
+                    "You need to know the password. ConvertDesk cannot find it out, and forgets it when you close the window.",
+                ));
             }
             Tool::Compress => {
                 ui.label(theme::strong("How small?"));
@@ -681,36 +686,40 @@ impl ConvertDesk {
         });
         ui.add_space(6.0);
         let count = self.list.items.len();
-        let picked = self.picker.as_ref().map_or(0, |p| p.chosen().len());
-        let pages = self.picker.as_ref().map_or(0, Picker::count);
+        let every_page = self.settings.every_page;
+        let kept = self.editor.as_ref().map_or(0, |e| e.result().len());
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let text = match tool {
-            Tool::Merge => format!("Merge {count} PDF{}", plural(count)),
-            Tool::Split if self.settings.every_page => format!("Save {pages} PDF{}", plural(pages)),
-            Tool::Split if picked == 0 => "Save pages".to_owned(),
-            Tool::Split => format!("Save {picked} page{}", plural(picked)),
+            Tool::Merge => format!("Merge {count} file{}", plural(count)),
+            Tool::EditPages if kept == 0 => "Save".to_owned(),
+            Tool::EditPages if every_page => format!("Save {kept} PDF{}", plural(kept)),
+            Tool::EditPages => format!("Save {kept} page{}", plural(kept)),
             Tool::Compress => format!("Compress {count} PDF{}", plural(count)),
+            Tool::Unlock => format!("Unlock {count} PDF{}", plural(count)),
             Tool::PdfToImages => "Save as images".to_owned(),
             Tool::ImagesToPdf => "Make a PDF".to_owned(),
             Tool::ConvertImages => format!("Convert {count} image{}", plural(count)),
         };
-        // Pages from before the mistake are still marked.
-        let typo = self.picker.as_ref().is_some_and(|p| p.error.is_some());
         let missing = if self.list.has_broken() {
             Some("Remove the file marked in red first.")
+        } else if self.list.has_locked() {
+            Some("Type the password of the locked file.")
         } else if tool == Tool::Merge && count < 2 {
-            Some("Add at least one more PDF.")
-        } else if tool == Tool::Split && !self.settings.every_page && typo {
-            Some("Check the page numbers.")
-        } else if tool == Tool::Split && !self.settings.every_page && picked == 0 {
-            Some("Click the pages you want to keep.")
+            Some("Add at least one more file.")
         } else {
-            None
+            match &self.editor {
+                // Pages from before the mistake are still marked.
+                Some(editor) if editor.error.is_some() => Some("Check the page numbers."),
+                Some(editor) if kept > 0 && !every_page && editor.is_unchanged() => {
+                    Some("Nothing is changed yet.")
+                }
+                _ => None,
+            }
         };
         // The line is always there, so that nothing jumps when it is needed.
         ui.label(theme::soft(missing.unwrap_or(" ")).size(13.5));
         let ready =
-            missing.is_none() && !self.list.is_reading() && (tool != Tool::Split || pages > 0);
+            missing.is_none() && self.list.is_ready() && (tool != Tool::EditPages || kept > 0);
         let size = vec2(ui.available_width(), 48.0);
         if ui
             .add_enabled_ui(ready, |ui| theme::primary_button(ui, &text, size))
@@ -727,7 +736,7 @@ impl ConvertDesk {
         };
         let mut ui = middle(ui, 420.0, 230.0);
         let (rect, _) = ui.allocate_exact_size(vec2(230.0, 100.0), Sense::hover());
-        scene(ui.painter(), tool, rect.center(), 1.0);
+        scene(ui.painter(), tool, rect.center(), 1.0, 1.0);
         ui.add_space(10.0);
         let cancelled = running.progress.is_cancelled();
         let text = if cancelled {
@@ -863,41 +872,77 @@ fn middle(ui: &mut egui::Ui, width: f32, height: f32) -> egui::Ui {
 
 fn draw_card(ui: &mut egui::Ui, rect: Rect, tool: Tool) -> egui::Response {
     let enabled = ui.is_enabled();
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, ui.scope_id().with(tool.name()), sense);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tool.name()));
-    let hovered = response.hovered() && enabled;
-    let stroke = if hovered {
-        Stroke::new(2.0, theme::CARBON)
-    } else {
-        Stroke::new(1.0, theme::LINE)
-    };
+    let response = card_response(ui, rect, tool.name());
     let painter = ui.painter();
-    let fill = if response.is_pointer_button_down_on() {
-        theme::CARBON_WASH
+    let (fill, stroke) = if response.is_pointer_button_down_on() {
+        (theme::CARBON_WASH, Stroke::new(2.0, theme::CARBON))
+    } else if response.hovered() && enabled {
+        (theme::SHEET, Stroke::new(2.0, theme::CARBON))
     } else {
-        theme::SHEET
+        (theme::SHEET, Stroke::new(1.0, theme::LINE))
     };
     painter.rect(rect, 10, fill, stroke, StrokeKind::Inside);
 
-    let text = rect.shrink(20.0);
+    let text = rect.shrink(18.0);
     let about = painter.layout(
         tool.about().to_owned(),
         regular(14.0),
         theme::INK_SOFT,
         text.width(),
     );
-    // Two lines for every card, so that all names are at the same height.
-    let name = pos2(text.left(), text.bottom() - 40.0 - 27.0);
+    // Three lines for every card, so that all names are at the same height.
+    let name = pos2(text.left(), text.bottom() - 57.0 - 27.0);
     painter.text(name, Align2::LEFT_TOP, tool.name(), bold(18.0), theme::INK);
     painter.galley(name + vec2(0.0, 28.0), about, theme::INK_SOFT);
     let picture = pos2(rect.center().x, (rect.top() + name.y) / 2.0 + 2.0);
-    scene(painter, tool, picture, if enabled { 1.0 } else { 0.7 });
+    let scale = ((rect.width() - 24.0) / 230.0).min(1.0);
+    scene(
+        painter,
+        tool,
+        picture,
+        scale,
+        if enabled { 1.0 } else { 0.7 },
+    );
     theme::focus_ring(ui, &response);
+    response
+}
+
+/// Says that files can also come first.
+fn draw_drop_card(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
+    let response = card_response(ui, rect, "Choose files first");
+    let color = if response.hovered() {
+        theme::CARBON
+    } else {
+        theme::INK_SOFT
+    };
+    let painter = ui.painter();
+    drawings::drop_frame(painter, rect.shrink(1.0), color);
+    let text = "Or drop your files here first, and pick a tool afterwards.".to_owned();
+    let mut text = egui::text::LayoutJob::simple(text, regular(14.0), color, rect.width() - 44.0);
+    text.halign = Align::Center;
+    let text = painter.layout_job(text);
+    let place = rect.center() - vec2(0.0, 26.0);
+    painter.text(
+        place,
+        Align2::CENTER_CENTER,
+        icon::FILE_PLUS,
+        regular(34.0),
+        color,
+    );
+    painter.galley(rect.center() + vec2(0.0, 4.0), text, color);
+    theme::focus_ring(ui, &response);
+    response
+}
+
+fn card_response(ui: &mut egui::Ui, rect: Rect, name: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, ui.scope_id().with(name), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {

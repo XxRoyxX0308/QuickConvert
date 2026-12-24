@@ -3,6 +3,7 @@ name = "convertdesk"
 version = "0.1.0"
 edition = "2024"
 description = "Simple PDF and image tools that run on your own computer"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }

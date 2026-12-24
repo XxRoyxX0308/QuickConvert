@@ -83,3 +83,11 @@ screenshots. To see how long big files take:
 PDFs are read and written with [lopdf](https://crates.io/crates/lopdf) and drawn with
 [hayro](https://crates.io/crates/hayro). The window is made with
 [egui](https://crates.io/crates/egui).
+
+## License
+
+ConvertDesk is free to use, change and share under the [MIT license](LICENSE).
+
+`ConvertDesk.exe` also contains software and fonts made by others. Their licenses are
+in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt). Pass that file on together with
+the program.

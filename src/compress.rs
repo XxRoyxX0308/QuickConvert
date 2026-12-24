@@ -306,9 +306,7 @@ impl Space {
 
 /// Whichever way a picture is turned, it cannot be shown any bigger than this.
 fn largest_page(doc: &Document) -> (f32, f32) {
-    let sides = doc
-        .page_iter()
-        .map(|page| pdf::page_sides(doc, page).unwrap_or((612.0, 792.0)));
+    let sides = doc.page_iter().map(|page| pdf::area(doc, page).size());
     let largest = sides.map(|(w, h)| w.max(h)).fold(1.0, f64::max) as f32;
     (largest, largest)
 }

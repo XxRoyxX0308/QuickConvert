@@ -2920,6 +2920,7 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "egui_kittest",
+ "harfrust",
  "hayro",
  "image",
  "jpeg-encoder",
@@ -2927,6 +2928,8 @@ dependencies = [
  "opener",
  "rayon",
  "rfd",
+ "subsetter",
+ "unicode-segmentation",
  "winresource",
 ]
 
@@ -3382,6 +3385,15 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-properties",
+]
+
+[[package]]
+name = "subsetter"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38803281d1c23166c5ebcb455439a5d2afe711cc909cf88af72448c297756ad6"
+dependencies = [
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]

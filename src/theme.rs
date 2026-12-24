@@ -2,6 +2,7 @@
 //! The look comes from carbon copy forms: violet ink on white, pink and yellow sheets.
 //! Pink always means PDF, and yellow always means picture.
 
+use crate::letters;
 use crate::render::windows_font;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Response, Role, Sense, Stroke,
@@ -37,6 +38,11 @@ pub fn bold(size: f32) -> FontId {
 
 pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
+}
+
+/// For text that is put on pages. Has exactly the fonts that also go into the PDF.
+pub fn on_page(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("page".into()))
 }
 
 pub fn apply(ctx: &egui::Context) {
@@ -104,6 +110,7 @@ fn fonts() -> egui::FontDefinitions {
     };
     let regular = load(&["segoeui.ttf", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"]);
     let bold = load(&["seguisb.ttf", "msjhbd.ttc", "YuGothR.ttc", "malgun.ttf"]);
+    let on_page = load(&letters::FONTS.map(|(file, _)| file));
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     let icons = "phosphor".to_owned();
     for (family, names) in [
@@ -117,7 +124,16 @@ fn fonts() -> egui::FontDefinitions {
             .collect();
         fonts.families.insert(family, list);
     }
+    let page = FontFamily::Name("page".into());
+    fonts.families.insert(page, on_page);
     fonts
+}
+
+pub fn text_field<'a>(text: &'a mut String, hint: &'static str) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .margin(Margin::symmetric(10, 7))
+        .desired_width(f32::INFINITY)
 }
 
 /// The one button on screen that matters most.
@@ -145,6 +161,76 @@ pub fn button(ui: &mut egui::Ui, text: &str) -> Response {
     let response = ui.add(egui::Button::new(text).min_size(vec2(0.0, 34.0)));
     focus_ring(ui, &response);
     response
+}
+
+/// Buttons that belong together, one of which is chosen. Used to switch between two views.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, tabs: &[(T, &str, &str)]) {
+    egui::Frame::new()
+        .fill(DESK)
+        .corner_radius(8)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for &(tab, icon, name) in tabs {
+                let chosen = *value == tab;
+                let text = format!("{icon}  {name}");
+                let color = if chosen { CARBON } else { INK_SOFT };
+                let text = ui.painter().layout_no_wrap(text, bold(14.5), color);
+                let size = vec2(text.size().x + 28.0, 30.0);
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                response
+                    .widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+                if chosen {
+                    let stroke = Stroke::new(1.0, LINE);
+                    ui.painter()
+                        .rect(rect, 6, SHEET, stroke, StrokeKind::Inside);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, 6, PRESSED);
+                }
+                let place = rect.center() - text.size() / 2.0;
+                ui.painter().galley(place, text, color);
+                focus_ring(ui, &response);
+                if response.clicked() {
+                    *value = tab;
+                }
+            }
+        });
+}
+
+/// A big button with a picture above its name, for things to work with.
+pub fn tile(ui: &mut egui::Ui, size: Vec2, icon: &str, name: &str, chosen: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+    let (fill, stroke) = if chosen {
+        (CARBON_WASH, Stroke::new(2.0, CARBON))
+    } else if response.hovered() {
+        (CARBON_WASH, Stroke::new(1.0, CARBON))
+    } else {
+        (SHEET, Stroke::new(1.0, LINE))
+    };
+    let color = if chosen { CARBON } else { INK };
+    let painter = ui.painter();
+    painter.rect(rect, 8, fill, stroke, StrokeKind::Inside);
+    let place = pos2(rect.center().x, rect.top() + size.y * 0.37);
+    painter.text(place, Align2::CENTER_CENTER, icon, regular(21.0), color);
+    let place = pos2(rect.center().x, rect.bottom() - 14.0);
+    painter.text(place, Align2::CENTER_CENTER, name, regular(13.0), color);
+    focus_ring(ui, &response);
+    response
+}
+
+/// A round spot of color to choose.
+pub fn swatch(ui: &mut egui::Ui, color: Color32, name: &str, chosen: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+    let painter = ui.painter();
+    painter.circle(rect.center(), 11.0, color, Stroke::new(1.0, INK_SOFT));
+    if chosen || response.hovered() {
+        let stroke = Stroke::new(if chosen { 2.5 } else { 1.0 }, CARBON);
+        painter.circle_stroke(rect.center(), 14.5, stroke);
+    }
+    focus_ring(ui, &response);
+    response.on_hover_text(name)
 }
 
 /// A small square button with a picture instead of words.

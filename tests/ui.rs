@@ -4,11 +4,15 @@
 mod common;
 
 use common::*;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, vec2};
+use eframe::egui::{
+    Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, Vec2, ViewportEvent, ViewportId, vec2,
+};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use lopdf::Document;
 use quickconvert::app::QuickConvert;
+use quickconvert::marks::Mark;
+use quickconvert::render::{Cache, Pages};
 use quickconvert::tool::Tool;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -56,7 +60,7 @@ impl Window {
     }
 
     fn drop_files(&mut self, files: &[PathBuf]) {
-        self.app().add(files.to_vec());
+        self.app().drop_files(files.to_vec());
         self.settle();
     }
 
@@ -73,7 +77,12 @@ impl Window {
     }
 
     fn click(&mut self, name: &str) {
-        self.harness.get_by_label_contains(name).click();
+        // The whole name is best, but a part of it is enough.
+        let exact = self.harness.query_all_by_label(name).next();
+        match exact {
+            Some(node) => node.click(),
+            None => self.harness.get_by_label_contains(name).click(),
+        }
         self.harness.run_steps(2);
         self.settle();
     }
@@ -131,6 +140,64 @@ impl Window {
                 .event(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
             self.harness.step();
         }
+    }
+
+    /// Clicks at a place, for example on the page.
+    fn click_at(&mut self, place: Pos2) {
+        self.harness.event(Event::PointerMoved(place));
+        self.harness.step();
+        self.button(place, true);
+        self.button(place, false);
+        self.harness.run_steps(2);
+    }
+
+    /// Draws a line on the page. 0, 0 is its upper left corner, and 1, 1 the lower right one.
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let (from, to) = (self.on_paper(from), self.on_paper(to));
+        self.hold(from, to);
+        self.button(to, false);
+        self.harness.run_steps(2);
+    }
+
+    fn paper(&self) -> Rect {
+        self.harness.get_by_label("Page to draw on").rect()
+    }
+
+    fn on_paper(&self, (x, y): (f32, f32)) -> Pos2 {
+        let paper = self.paper();
+        paper.min + paper.size() * vec2(x, y)
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.harness.event(Event::Text(text.to_owned()));
+        self.harness.run_steps(2);
+    }
+
+    /// The marks on each page.
+    fn marks(&mut self) -> Vec<Vec<Mark>> {
+        let marks = |sheet: &quickconvert::sheets::Sheet| {
+            sheet.marks.iter().map(|mark| (**mark).clone()).collect()
+        };
+        self.app().editor().sheets().iter().map(marks).collect()
+    }
+
+    /// Which page of its file every page is, counted from 1, and how far it is turned.
+    fn order(&mut self) -> Vec<(usize, u16)> {
+        let sheets = self.app().editor().sheets();
+        sheets
+            .iter()
+            .map(|sheet| (sheet.page + 1, sheet.turn))
+            .collect()
+    }
+
+    fn choose(&mut self, list: &str, entry: &str) {
+        self.click(list);
+        let role = |node: &egui_kittest::Node| node.accesskit_node().role() == Role::Button;
+        // The list opens after everything else, so its entry is the last one with this name.
+        let last = self.harness.get_all_by_label(entry).rfind(role);
+        last.unwrap().click();
+        self.harness.run_steps(2);
+        self.settle();
     }
 
     fn list(&mut self) -> Vec<String> {
@@ -211,24 +278,23 @@ fn merging_in_another_order() {
     assert!(window.shows("Drop your PDFs and images here"));
 }
 
+fn many_colors(count: usize) -> Vec<[u8; 3]> {
+    let colors = [RED, GREEN, BLUE, WHITE].into_iter().cycle();
+    colors.take(count).collect()
+}
+
 #[test]
-fn keeping_pages_by_clicking_and_typing() {
+fn splitting_by_clicking_and_typing() {
     let mut window = Window::open("split");
-    let colors: Vec<[u8; 3]> = [RED, GREEN, BLUE, WHITE]
-        .into_iter()
-        .cycle()
-        .take(14)
-        .collect();
-    let files = window.pdfs(&[("Handbook.pdf", &colors)]);
-    window.click("Edit pages");
+    let files = window.pdfs(&[("Handbook.pdf", &many_colors(14))]);
+    window.click("Split PDF");
     window.drop_files(&files);
-    assert!(window.shows("Nothing is changed yet") && window.shows("Save 14 pages"));
+    assert!(window.shows("Click the pages you want"));
     window.page(2).click();
     window.harness.run_steps(2);
     window.page(5).click_modifiers(Modifiers::SHIFT);
     window.harness.run_steps(2);
-    assert!(window.shows("Save 4 pages"));
-    window.shot("pages");
+    window.shot("split");
 
     // Typing changes the pages too. Mistakes are explained.
     let field = window.harness.get_by_role(Role::TextInput);
@@ -237,18 +303,35 @@ fn keeping_pages_by_clicking_and_typing() {
     window.harness.run_steps(2);
     assert!(window.shows("There is no page 99") && window.shows("Check the page numbers"));
     window.key(Modifiers::NONE, Key::Backspace);
-    assert!(window.shows("Save 5 pages"));
     window.click("Save 5 pages");
     assert_eq!(
         window.results(),
         [window.dir.join("Handbook pages 2-5, 9.pdf")]
     );
-    window.click("Do more files");
 
-    window.drop_files(&files);
+    // The pages are still there afterwards.
+    window.shot("split done");
+    window.click("Back to the pages");
+    assert!(window.shows("Save 5 pages"));
+    window.click("Cut into parts");
+    assert!(window.shows("Click where a new PDF starts"));
+    window.page(4).click();
+    window.page(9).click();
+    window.harness.run_steps(2);
+    window.shot("split parts");
+    window.click("Save 3 PDFs");
+    let counts = |files: Vec<PathBuf>| -> Vec<usize> {
+        let count = |file: &PathBuf| Document::load(file).unwrap().page_iter().count();
+        files.iter().map(count).collect()
+    };
+    assert_eq!(counts(window.results()), [3, 5, 6]);
+    window.click("Back to the pages");
+    window.click("Cut");
+    window.click("Save 7 PDFs");
+    assert_eq!(counts(window.results()), [2; 7]);
+    window.click("Back to the pages");
     window.click("One PDF per page");
     window.click("Save 14 PDFs");
-    window.shot("pages done");
     assert_eq!(window.results().len(), 14);
 }
 
@@ -256,47 +339,321 @@ fn keeping_pages_by_clicking_and_typing() {
 fn moving_turning_and_removing_pages() {
     let mut window = Window::open("pages");
     let files = window.pdfs(&[("Scan.pdf", &[RED, GREEN, BLUE, WHITE, RED, GREEN])]);
-    window.click("Edit pages");
+    window.click("Edit PDF");
+    window.shot("edit empty");
     window.drop_files(&files);
+    assert!(window.shows("Nothing is changed yet"));
+    window.shot("edit");
     window.click("Turn page 2");
     window.click("Remove page 3");
-    assert!(window.shows("Save 5 pages"));
-    // Page 6 goes to the very front.
+    // The last page goes to the very front.
     let (from, to) = (
-        window.page(6).rect().center(),
+        window.page(5).rect().center(),
         window.page(1).rect().left_center(),
     );
     window.hold(from, to);
-    window.shot("pages drag");
+    window.shot("edit drag");
     window.button(to, false);
     window.harness.run_steps(2);
-    let x = |window: &Window, page| window.page(page).rect().left();
-    assert!(x(&window, 6) < x(&window, 1) && x(&window, 1) < x(&window, 2));
+    let expected = [(6, 0), (1, 0), (2, 90), (4, 0), (5, 0)];
+    assert_eq!(window.order(), expected);
     // Dragging is not clicking: nothing is picked.
-    assert!(window.shows("Save 5 pages"));
-    window.shot("pages edited");
-    window.click("Save 5 pages");
+    assert!(window.shows("All pages"));
+
+    // Picked pages move together.
+    window.page(2).click();
+    window.harness.run_steps(2);
+    window.page(4).click();
+    window.harness.run_steps(2);
+    assert!(window.shows("2 pages picked"));
+    let (from, to) = (
+        window.page(4).rect().center(),
+        window.page(5).rect().right_center(),
+    );
+    window.hold(from, to);
+    window.shot("edit drag two");
+    window.button(to, false);
+    window.harness.run_steps(2);
+    let moved = [(6, 0), (2, 90), (5, 0), (1, 0), (4, 0)];
+    assert_eq!(window.order(), moved);
+    window.click("Turn left");
+    let turned = [(6, 0), (2, 90), (5, 0), (1, 270), (4, 270)];
+    assert_eq!(window.order(), turned);
+    window.shot("edit picked");
+
+    // Every step can be taken back, and done again.
+    window.key(Modifiers::COMMAND, Key::Z);
+    window.click("Undo");
+    assert_eq!(window.order(), expected);
+    window.click("Redo");
+    assert_eq!(window.order(), moved);
+
+    window.click("Save PDF");
     let results = window.results();
-    assert_eq!(results, [window.dir.join("Scan pages 6, 1-2, 4-5.pdf")]);
-    let pages = quickconvert::render::Pages::open(&results[0], "").unwrap();
+    assert_eq!(results, [window.dir.join("Scan edited.pdf")]);
+    let pages = Pages::open(&results[0], "").unwrap();
     let sizes: Vec<_> = (0..5).map(|page| pages.size(page)).collect();
     let (standing, lying) = ((300.0, 400.0), (400.0, 300.0));
-    assert_eq!(sizes, [standing, standing, lying, standing, standing]);
-    window.click("Do more files");
+    assert_eq!(sizes, [standing, lying, standing, standing, standing]);
 
-    // Everything can be taken back, and removed pages cannot be typed.
+    window.click("Back to the pages");
+    assert_eq!(window.order(), moved);
+    window.click("Keep these");
+    assert_eq!(window.order(), [(1, 0), (4, 0)]);
+}
+
+#[test]
+fn putting_files_together_in_the_editor() {
+    let mut window = Window::open("together");
+    let mut files = window.pdfs(&[
+        ("Contract.pdf", &[WHITE, WHITE]),
+        ("Terms.pdf", &[GREEN, GREEN, GREEN]),
+        ("plain.pdf", &[BLUE]),
+    ]);
+    let locked = window.dir.join("Bank.pdf");
+    lock(&files.pop().unwrap(), &locked, "A123", Lock::Aes256);
+    let photo_file = window.dir.join("Receipt.jpg");
+    turned_jpg(&photo_file, &photo(800, 600), 6);
+    window.click("Edit PDF");
+    window.drop_files(&[files[1].clone(), photo_file, locked, files[0].clone()]);
+    let names = |window: &mut Window| -> Vec<String> {
+        let sheets = window.app().editor().sheets().iter();
+        sheets.map(|sheet| sheet.name.to_string()).collect()
+    };
+    // Sorted by name. The locked file waits for its password, and finds its place afterwards.
+    assert_eq!(
+        names(&mut window),
+        [
+            "Contract.pdf",
+            "Contract.pdf",
+            "Receipt.jpg",
+            "Terms.pdf",
+            "Terms.pdf",
+            "Terms.pdf"
+        ]
+    );
+    assert!(window.shows("Type the password of the locked file"));
+    window.shot("edit locked");
+    window.password("Bank.pdf", "A123");
+    assert_eq!(names(&mut window)[..2], ["Bank.pdf", "Contract.pdf"]);
+    // Images get pages like those of the PDFs.
+    let size = window.app().editor().sheets()[3].size();
+    assert_eq!((size.x, size.y), (300.0, 400.0));
+
+    window.choose("Split", "Cut into parts");
+    assert!(window.shows("Say where a new PDF starts"));
+    let field = window.harness.get_by_label("New PDFs start at page");
+    field.focus();
+    window.harness.run_steps(2);
+    window.type_text("4, 5");
+    window.choose("Compress", "Smaller");
+    window.shot("edit parts");
+    window.click("Save 3 PDFs");
+    window.shot("edit parts done");
+    let results = window.results();
+    let part = |n| {
+        let folder = window.dir.join("Bank parts");
+        folder.join(format!("Bank part {n}.pdf"))
+    };
+    assert_eq!(results, [part(1), part(2), part(3)]);
+    assert_eq!(Document::load(&results[2]).unwrap().page_iter().count(), 3);
+    assert!(window.shows("opens without a password"));
+}
+
+#[test]
+fn drawing_and_writing_on_a_page() {
+    let mut window = Window::open("draw");
+    let files = window.pdfs(&[("Form.pdf", &[WHITE, WHITE, WHITE])]);
+    window.click("Edit PDF");
+    window.drop_files(&files);
+    // The second page is turned before drawing on it.
+    window.click("Turn page 2");
+    window.click("Draw and write");
+    window.shot("draw empty");
+    window.click("Show page 2");
+    let paper = window.paper();
+    assert!((paper.width() / paper.height() - 4.0 / 3.0).abs() < 0.01);
+
+    window.click("Red");
+    window.drag((0.1, 0.5), (0.4, 0.5));
+    window.click("Marker");
+    // Text stays readable while the marker goes over it.
+    let (from, to) = (window.on_paper((0.94, 0.2)), window.on_paper((0.94, 0.5)));
+    window.hold(from, to);
+    window.shot("draw marker");
+    window.button(to, false);
+    window.harness.run_steps(2);
+    window.key(Modifiers::COMMAND, Key::Z);
+    window.drag((0.1, 0.7), (0.6, 0.7));
+    window.click("Text");
+    let place = window.on_paper((0.5, 0.3));
+    window.click_at(place);
+    window.type_text("Approved \u{6838}\u{51c6}");
+    window.shot("draw typing");
+    // A click somewhere else ends the text, and does not start a new one.
+    let place = window.on_paper((0.8, 0.9));
+    window.click_at(place);
+    let marks = window.marks();
+    assert_eq!([marks[0].len(), marks[1].len(), marks[2].len()], [0, 3, 0]);
+    let [Mark::Line(pen), Mark::Line(marker), Mark::Text(text)] = marks[1].as_slice() else {
+        panic!("{marks:?}");
+    };
+    assert!(!pen.marker && marker.marker && pen.color[0] > 150);
+    assert_eq!(
+        (text.text.as_str(), text.turn),
+        ("Approved \u{6838}\u{51c6}", 270)
+    );
+    // It is still selected, and can be made bigger and moved.
+    window.shot("draw");
+    let start = text.corner;
+    window.click("Select");
+    window.drag((0.55, 0.3), (0.3, 0.15));
+    let Mark::Text(moved) = &window.marks()[1][2] else {
+        panic!("still text");
+    };
+    // On the turned page, going left is going down, and going up is going left.
+    let by = moved.corner - start;
+    assert!((by - vec2(-45.0, 100.0)).length() < 3.0, "{by:?}");
+    window.key(Modifiers::NONE, Key::ArrowRight);
+    window.key(Modifiers::NONE, Key::ArrowRight);
+    window.key(Modifiers::COMMAND, Key::Z);
+    let Mark::Text(back) = &window.marks()[1][2] else {
+        panic!("still text");
+    };
+    assert_eq!(back.corner, moved.corner);
+
+    // The picture is dropped on the page.
+    let logo = window.dir.join("logo.png");
+    half_clear(300, 200).save(&logo).unwrap();
+    window.drop_files(&[logo]);
+    let marks = window.marks();
+    let Some(Mark::Image(image)) = marks[1].last() else {
+        panic!("{marks:?}");
+    };
+    assert_eq!(image.turn, 270);
+    window.shot("draw image");
+    window.click("Copy to all pages");
+    let marks = window.marks();
+    assert_eq!([marks[0].len(), marks[1].len(), marks[2].len()], [1, 4, 1]);
+    assert!(matches!(&marks[0][0], Mark::Image(image) if image.turn == 0));
+
+    // The eraser only takes lines.
+    window.click("Eraser");
+    window.drag((0.05, 0.45), (0.95, 0.95));
+    let left = window.marks()[1].len();
+    assert_eq!(left, 2, "{:?}", window.marks()[1]);
+    window.click("Undo");
+    window.shot("draw all");
+
+    // What was made looks the same as in the window.
+    window.click("Pages");
+    window.shot("edit with marks");
+    window.click("Save PDF");
+    let pages = Pages::open(&window.results()[0], "").unwrap();
+    assert_eq!(pages.size(1), (400.0, 300.0));
+    let drawn = pages.draw(1, 2.0, &Cache::new()).unwrap();
+    drawn.save(window.dir.join("page 2.png")).unwrap();
+    let at = |x: f32, y: f32| {
+        let (width, height) = (drawn.width() as f32, drawn.height() as f32);
+        drawn.get_pixel((x * width) as u32, (y * height) as u32).0
+    };
+    assert!(close(at(0.2, 0.5), [205, 32, 32]), "{:?}", at(0.2, 0.5));
+    assert!(close(at(0.5, 0.7), [255, 235, 90]), "{:?}", at(0.5, 0.7));
+    assert!(close(at(0.4, 0.4), RED) && close(at(0.6, 0.6), WHITE));
+}
+
+#[test]
+fn text_can_be_changed_later() {
+    let mut window = Window::open("retype");
+    // Only tests stop when a letter has no font. The real window draws a box instead.
+    let policy = eframe::egui::MissingGlyphPolicy::Tofu;
+    window.harness.ctx.set_missing_glyph_policy(policy);
+    let files = window.pdfs(&[("Form.pdf", &[WHITE])]);
+    window.click("Edit PDF");
+    window.drop_files(&files);
+    window.click("Draw and write");
+    window.click("Text");
+    let place = window.on_paper((0.2, 0.5));
+    window.click_at(place);
+    window.type_text("Tom");
+    // Saving takes text along that is still being typed.
+    window.click("Save PDF");
+    assert!(window.marks()[0].len() == 1);
+    window.click("Back to the pages");
+    assert!(window.shows("Page to draw on"));
+    window.click_at(place + vec2(4.0, 0.0));
+    window.key(Modifiers::COMMAND, Key::A);
+    window.type_text("Anna \u{f0000}");
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(window.shows("cannot be written"));
+    let texts = |window: &mut Window| -> Vec<String> {
+        let text = |mark: &Mark| match mark {
+            Mark::Text(text) => text.text.clone(),
+            other => panic!("{other:?}"),
+        };
+        window.marks()[0].iter().map(text).collect()
+    };
+    assert_eq!(texts(&mut window), ["Anna"]);
+    window.click("Undo");
+    assert_eq!(texts(&mut window), ["Tom"]);
+    // Text without letters is no text.
+    window.click_at(place + vec2(4.0, 0.0));
+    window.key(Modifiers::COMMAND, Key::A);
+    window.key(Modifiers::NONE, Key::Backspace);
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(texts(&mut window).is_empty());
+
+    // Zooming shows a part of the page.
+    let before = window.paper();
+    window.click("Zoom in");
+    window.click("Zoom in");
+    let after = window.paper();
+    assert!(after.width() > before.width() * 1.5);
+    let moved = after.center() - before.center();
+    assert!(moved.length() < 3.0, "{moved:?}, {before:?} to {after:?}");
+    window.shot("draw zoomed");
+    // The wheel zooms in on what is below the mouse.
+    let corner = after.min + vec2(200.0, 200.0);
+    let on_page = |paper: Rect| (corner - paper.min) / paper.size();
+    window.harness.event(Event::PointerMoved(corner));
+    window.harness.step();
+    window.harness.event(Event::Zoom(1.3));
+    window.harness.run_steps(6);
+    let closer = window.paper();
+    assert!(closer.width() > after.width() * 1.2);
+    let slip = on_page(closer) - on_page(after);
+    assert!(slip.length() < 0.01, "{slip:?}");
+}
+
+#[test]
+fn changes_are_not_lost_by_accident() {
+    let mut window = Window::open("leaving");
+    let files = window.pdfs(&[("Scan.pdf", &[RED, GREEN, BLUE])]);
+    window.click("Edit PDF");
     window.drop_files(&files);
     window.click("Remove page 1");
-    let field = window.harness.get_by_role(Role::TextInput);
-    field.focus();
-    field.type_text("1");
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(window.shows("Your changes are not saved"));
+    window.shot("leaving");
+    window.click("Keep editing");
+    assert_eq!(window.order().len(), 2);
+    // Closing the window asks too, and Escape means no.
+    let viewports = &mut window.harness.input_mut().viewports;
+    let events = &mut viewports.entry(ViewportId::ROOT).or_default().events;
+    events.push(ViewportEvent::Close);
     window.harness.run_steps(2);
-    assert!(window.shows("You removed page 1"));
-    window.click("Undo all");
-    window.click("Right");
-    window.shot("pages turned");
-    window.click("Save 6 pages");
-    assert_eq!(window.results(), [window.dir.join("Scan edited.pdf")]);
+    assert!(window.shows("Your changes are not saved"));
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(!window.shows("Your changes are not saved"));
+    assert_eq!(window.order().len(), 2);
+    window.click("All tools");
+    window.click("Leave without saving");
+    assert!(window.shows("1 PDF ready"));
+    // Without changes, there is nothing to ask.
+    window.click("Edit PDF");
+    assert_eq!(window.order().len(), 3);
+    window.key(Modifiers::NONE, Key::Escape);
+    assert!(window.shows("1 PDF ready"));
 }
 
 #[test]
@@ -333,20 +690,22 @@ fn passwords_open_locked_files() {
     }
 
     // Other tools ask too. Passwords are remembered as long as the window is open.
-    window.app().open(Tool::EditPages);
+    window.app().open(Tool::Split);
     window.drop_files(&locked[1..2]);
     window.page(2).click();
     window.harness.run_steps(2);
     window.click("Save 1 page");
     assert!(window.shows("opens without a password"));
     let mut window = Window::open("locked again");
-    window.app().open(Tool::EditPages);
+    window.app().open(Tool::Edit);
     let file = window.pdfs(&[("p.pdf", &[RED, GREEN])]).remove(0);
     let locked = window.dir.join("locked.pdf");
     lock(&file, &locked, "A123", Lock::Rc4);
     window.drop_files(&[locked]);
     window.password("locked.pdf", "A123");
-    assert!(window.shows("Save 2 pages"));
+    // Even without changes there is something to save: a copy that opens without a password.
+    window.click("Save PDF");
+    assert!(window.shows("opens without a password"));
 }
 
 #[test]
@@ -481,10 +840,14 @@ fn problems_are_explained() {
     window.shot("problems saving");
     assert!(window.app().outcome().is_none());
 
-    window.app().open(Tool::EditPages);
-    let broken = window.dir.join("broken.pdf");
-    window.drop_files(&[broken]);
-    assert!(window.shows("damaged"));
+    for tool in [Tool::Edit, Tool::Split] {
+        window.app().open(tool);
+        let broken = window.dir.join("broken.pdf");
+        window.drop_files(&[broken]);
+        assert!(window.shows("damaged"));
+        window.click("Remove broken.pdf");
+        assert!(!window.shows("damaged"));
+    }
 }
 
 #[test]
@@ -498,7 +861,16 @@ fn everything_fits_into_the_smallest_window() {
     window.shot("small files");
     let button = window.harness.get_by_label("Save as images").rect();
     assert!(button.bottom() < 600.0, "{button:?}");
-    window.app().open(Tool::EditPages);
+    window.app().open(Tool::Split);
     window.drop_files(&files[..1]);
-    window.shot("small pages");
+    window.shot("small split");
+    window.app().open(Tool::Edit);
+    window.drop_files(&files[..1]);
+    window.choose("Split", "Cut into parts");
+    window.shot("small edit");
+    window.click("Draw and write");
+    window.click("Text");
+    window.shot("small draw");
+    let button = window.harness.get_by_label("Save PDF").rect();
+    assert!(button.bottom() < 600.0, "{button:?}");
 }

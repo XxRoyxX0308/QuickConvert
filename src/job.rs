@@ -8,6 +8,7 @@ use crate::render::{Cache, Pages};
 use crate::tool::Kind;
 use crate::{Result, images};
 use rayon::prelude::*;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -20,23 +21,64 @@ pub struct Input {
     pub path: PathBuf,
     /// Empty for files that have none.
     pub password: String,
+    /// The PDF to use instead of the file itself, if it is in memory. Images are turned into one
+    /// before they are edited.
+    pub pdf: Option<Arc<Vec<u8>>>,
 }
 
 impl From<PathBuf> for Input {
     fn from(path: PathBuf) -> Input {
         let password = String::new();
-        Input { path, password }
+        Input {
+            path,
+            password,
+            pdf: None,
+        }
+    }
+}
+
+/// How to cut a PDF into several ones.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Split {
+    EveryPage,
+    /// A new PDF starts at each of these places, counted from 0.
+    At(Vec<usize>),
+}
+
+impl Split {
+    /// The pages of each new PDF, for `count` pages altogether.
+    pub fn parts(&self, count: usize) -> Vec<Range<usize>> {
+        let mut starts = vec![0];
+        match self {
+            Split::EveryPage => starts.extend(1..count),
+            Split::At(places) => starts.extend(places.iter().filter(|&&p| p > 0 && p < count)),
+        }
+        starts.sort();
+        starts.dedup();
+        let ends = starts[1..].iter().copied().chain([count]);
+        starts
+            .iter()
+            .copied()
+            .zip(ends)
+            .map(|(a, b)| a..b)
+            .collect()
     }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Task {
+    /// Puts these pages together, from all files.
+    Edit {
+        pages: Vec<PageEdit>,
+        split: Option<Split>,
+        level: Option<Level>,
+    },
     /// Joins PDFs and images.
     Merge,
-    /// Makes one PDF with these pages.
-    EditPages(Vec<PageEdit>),
-    /// Makes one PDF for each of these pages.
-    EveryPage(Vec<PageEdit>),
+    /// Cuts a PDF into several ones.
+    Split(Split),
+    /// Makes one PDF with some of the pages.
+    TakeOut(Vec<usize>),
     /// Saves copies that open without a password.
     Unlock,
     Compress(Level),
@@ -121,39 +163,62 @@ static WORKERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 /// Runs a task and saves the results in `folder`. If it fails, no new files are left.
 pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> Result<Outcome> {
     let first = files.first().ok_or("There are no files.")?;
-    let name = stem(&first.path);
+    let name_of_first = stem(&first.path);
     let mut output = Output::new(folder);
     let mut outcome = Outcome::default();
     let work = || match task {
-        Task::Merge => merge(files, &name, &output, progress),
-        Task::EditPages(pages) => {
-            progress.expect(2);
-            let source = open(first)?;
-            progress.step();
-            progress.check()?;
-            let mut builder = Builder::new();
-            builder.add_pages(&source, pages);
-            let what = if pages.len() == source.page_iter().count() {
-                "edited".to_owned()
-            } else {
-                pages_label(&pages.iter().map(|edit| edit.page).collect::<Vec<_>>())
-            };
-            output.save(&format!("{name} {what}"), "pdf", &builder.finish()?)
+        Task::Merge => merge(files, &name_of_first, &output, progress),
+        Task::Edit {
+            pages,
+            split,
+            level,
+        } => {
+            // Files whose pages were all removed are not needed.
+            let mut used: Vec<usize> = pages.iter().map(|edit| edit.file).collect();
+            used.sort();
+            used.dedup();
+            let place = |file| used.binary_search(&file).unwrap_or(0);
+            let pages: Vec<PageEdit> = pages
+                .iter()
+                .map(|edit| PageEdit {
+                    file: place(edit.file),
+                    ..edit.clone()
+                })
+                .collect();
+            let used: Vec<&Input> = used.iter().filter_map(|&file| files.get(file)).collect();
+            let name = pages.first().and_then(|edit| used.get(edit.file));
+            let name = name.map_or(name_of_first.clone(), |file| stem(&file.path));
+            let split = split.as_ref().map(|split| (split, name.as_str()));
+            let sizes = build(
+                &open_all(&used, progress)?,
+                &pages,
+                (split, &format!("{name} edited")),
+                *level,
+                &mut output,
+                progress,
+            )?;
+            if level.is_some() {
+                // Less than 3% is not worth mentioning.
+                if sizes.1 * 100 > sizes.0 * 97 {
+                    let note = "There was nothing to make smaller.";
+                    outcome.notes.push(note.to_owned());
+                } else {
+                    outcome.sizes = Some(sizes);
+                }
+            }
+            Ok(())
         }
-        Task::EveryPage(pages) => {
-            let source = open(first)?;
-            let count = source.page_iter().count();
-            progress.expect(pages.len());
-            output = Output::in_new_folder(folder, &format!("{name} pages"))?;
-            pages.par_iter().try_for_each(|edit| {
-                progress.check()?;
-                let mut builder = Builder::new();
-                builder.add_pages(&source, &[*edit]);
-                let name = page_name(&name, edit.page, count);
-                output.save(&name, "pdf", &builder.finish()?)?;
-                progress.step();
-                Ok(())
-            })
+        Task::Split(split) => {
+            let source = open_all(&[first], progress)?;
+            let pages = untouched(0..source[0].0.page_iter().count());
+            let names = (Some((split, name_of_first.as_str())), "");
+            build(&source, &pages, names, None, &mut output, progress).map(|_| ())
+        }
+        Task::TakeOut(pages) => {
+            let name = format!("{name_of_first} {}", pages_label(pages));
+            let pages = untouched(pages.iter().copied());
+            let source = open_all(&[first], progress)?;
+            build(&source, &pages, (None, &name), None, &mut output, progress).map(|_| ())
         }
         Task::Unlock => {
             progress.expect(files.len());
@@ -200,7 +265,7 @@ pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> 
             let total: usize = sources.iter().map(Pages::count).sum();
             progress.expect(total);
             if total > 1 {
-                output = Output::in_new_folder(folder, &format!("{name} images"))?;
+                output = Output::in_new_folder(folder, &format!("{name_of_first} images"))?;
             }
             for (file, source) in files.iter().zip(&sources) {
                 let (name, count) = (stem(&file.path), source.count());
@@ -217,7 +282,7 @@ pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> 
                         let name = if count == 1 {
                             name.clone()
                         } else {
-                            page_name(&name, page, count)
+                            numbered(&name, "page", page, count)
                         };
                         output.save(&name, format.ending(), &bytes)?;
                         progress.step();
@@ -241,7 +306,7 @@ pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> 
             for picture in pictures {
                 builder.add_picture(picture, *paper, *border);
             }
-            output.save(&name, "pdf", &builder.finish()?)
+            output.save(&name_of_first, "pdf", &builder.finish()?)
         }
         Task::ConvertImages(format) => {
             progress.expect(files.len());
@@ -274,7 +339,11 @@ pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> 
             outcome.files = output.finish();
             let makes_pdfs = matches!(
                 task,
-                Task::Merge | Task::EditPages(_) | Task::EveryPage(_) | Task::Compress(_)
+                Task::Edit { .. }
+                    | Task::Merge
+                    | Task::Split(_)
+                    | Task::TakeOut(_)
+                    | Task::Compress(_)
             );
             if makes_pdfs
                 && !outcome.files.is_empty()
@@ -292,6 +361,59 @@ pub fn run(task: &Task, files: &[Input], folder: &Path, progress: &Progress) -> 
     }
 }
 
+/// Pages as they are, from the first file.
+fn untouched(pages: impl Iterator<Item = usize>) -> Vec<PageEdit> {
+    let edit = |page| PageEdit {
+        page,
+        ..PageEdit::default()
+    };
+    pages.map(edit).collect()
+}
+
+/// Makes one or more PDFs out of pages. `names` has the way to split them with the name of the
+/// parts, and the name for everything in one PDF. Returns the size before and after compressing.
+fn build(
+    sources: &[(lopdf::Document, String)],
+    pages: &[PageEdit],
+    names: (Option<(&Split, &str)>, &str),
+    level: Option<Level>,
+    output: &mut Output,
+    progress: &Progress,
+) -> Result<(u64, u64)> {
+    let make = |name: &str, output: &Output, pages: &[PageEdit]| {
+        progress.check()?;
+        let mut builder = Builder::new();
+        builder.add_pages(sources, pages)?;
+        let mut doc = builder.build()?;
+        let (before, bytes) = match level {
+            Some(level) => (pdf::saved_size(&mut doc), compress(doc, level, progress)?),
+            None => (0, pdf::save(doc)?),
+        };
+        output.save(name, "pdf", &bytes)?;
+        progress.step();
+        Ok((before, bytes.len() as u64))
+    };
+    let (split, whole) = names;
+    let parts = split.map(|(split, name)| (split, name, split.parts(pages.len())));
+    let Some((split, name, parts)) = parts else {
+        progress.expect(1);
+        return make(whole, output, pages);
+    };
+    let what = match split {
+        Split::EveryPage => "page",
+        Split::At(_) => "part",
+    };
+    progress.expect(parts.len());
+    *output = Output::in_new_folder(&output.folder, &format!("{name} {what}s"))?;
+    let output = &*output;
+    let count = parts.len();
+    parts
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, part)| make(&numbered(name, what, i, count), output, &pages[part]))
+        .try_reduce(|| (0, 0), |a, b| Ok((a.0 + b.0, a.1 + b.1)))
+}
+
 fn merge(files: &[Input], name: &str, output: &Output, progress: &Progress) -> Result<()> {
     progress.expect(files.len() + 1);
     let is_image = |file: &Input| Kind::of(&file.path) == Some(Kind::Image);
@@ -303,7 +425,12 @@ fn merge(files: &[Input], name: &str, output: &Output, progress: &Progress) -> R
     // Images get pages like those of the first PDF.
     let first = files.iter().position(|file| !is_image(file));
     let mut opened = first.map(|i| open(&files[i])).transpose()?;
-    let paper = opened.as_ref().map_or(Paper::A4, Paper::like);
+    let page = opened
+        .as_ref()
+        .and_then(|doc| Some((doc, doc.page_iter().next()?)));
+    let paper = page.map_or(Paper::A4, |(doc, page)| {
+        Paper::like(pdf::area(doc, page).size())
+    });
 
     let mut builder = Builder::new();
     for (i, (file, picture)) in files.iter().zip(pictures).enumerate() {
@@ -321,8 +448,24 @@ fn merge(files: &[Input], name: &str, output: &Output, progress: &Progress) -> R
     output.save(&format!("{name} merged"), "pdf", &builder.finish()?)
 }
 
+/// Opens files, together with their names.
+fn open_all(files: &[&Input], progress: &Progress) -> Result<Vec<(lopdf::Document, String)>> {
+    progress.expect(files.len());
+    let open = |file: &&Input| {
+        progress.check()?;
+        let source = (open(file)?, stem(&file.path));
+        progress.step();
+        Ok(source)
+    };
+    files.iter().map(open).collect()
+}
+
 fn open(file: &Input) -> Result<lopdf::Document> {
-    pdf::open(&file.path, &file.password).map_err(|error| blame(file, error))
+    let doc = match &file.pdf {
+        Some(bytes) => pdf::read(bytes, &file.password),
+        None => pdf::open(&file.path, &file.password),
+    };
+    doc.map_err(|error| blame(file, error))
 }
 
 fn pack(file: &Input) -> Result<Picture> {
@@ -335,9 +478,9 @@ fn blame(file: &Input, error: String) -> String {
 }
 
 /// "report page 007", with as many digits as the last page needs, so that names sort well.
-fn page_name(name: &str, page: usize, count: usize) -> String {
+fn numbered(name: &str, what: &str, index: usize, count: usize) -> String {
     let digits = count.to_string().len();
-    format!("{name} page {:0digits$}", page + 1)
+    format!("{name} {what} {:0digits$}", index + 1)
 }
 
 /// "page 4", "pages 1-3, 5", or "selected pages" if that gets too long for a file name.
@@ -464,8 +607,15 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_a_split() {
+        assert_eq!(Split::EveryPage.parts(3), [0..1, 1..2, 2..3]);
+        assert_eq!(Split::At(vec![7, 0, 2, 2]).parts(5), [0..2, 2..5]);
+        assert_eq!(Split::At(vec![]).parts(5).len(), 1);
+    }
+
+    #[test]
     fn page_labels() {
-        assert_eq!(page_name("a", 6, 120), "a page 007");
+        assert_eq!(numbered("a", "page", 6, 120), "a page 007");
         assert_eq!(pages_label(&[3]), "page 4");
         assert_eq!(pages_label(&[0, 1, 2, 4]), "pages 1-3, 5");
         let odd: Vec<usize> = (0..60).step_by(2).collect();

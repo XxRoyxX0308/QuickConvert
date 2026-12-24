@@ -23,6 +23,8 @@ const MAX_SIDE: f32 = 16_000.0;
 
 pub struct Pages {
     pdf: Pdf,
+    /// The whole file.
+    pub bytes: Arc<Vec<u8>>,
 }
 
 /// Remembers fonts and letters between pages. Every thread needs its own.
@@ -36,7 +38,12 @@ impl Pages {
 
     /// Tries several passwords, and returns the one that fits.
     pub fn open_with_any(path: &Path, passwords: &[String]) -> Result<(Pages, String)> {
-        let bytes = Arc::new(images::read(path)?);
+        Pages::read_with_any(images::read(path)?, passwords)
+    }
+
+    /// The same for a PDF that is in memory already.
+    pub fn read_with_any(bytes: Vec<u8>, passwords: &[String]) -> Result<(Pages, String)> {
+        let bytes = Arc::new(bytes);
         for password in passwords {
             let pdf = match guarded(|| Pdf::new_with_password(bytes.clone(), password))? {
                 Ok(pdf) => pdf,
@@ -47,7 +54,7 @@ impl Pages {
             if pdf.pages().is_empty() {
                 return Err(DAMAGED.to_owned());
             }
-            return Ok((Pages { pdf }, password.clone()));
+            return Ok((Pages { pdf, bytes }, password.clone()));
         }
         Err(LOCKED.to_owned())
     }

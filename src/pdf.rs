@@ -3,6 +3,8 @@
 //! A new PDF is always built from nothing, and only what its pages use is copied. So a page that
 //! was left out cannot stay hidden inside the file.
 
+use crate::letters::Letters;
+use crate::marks::{self, Area, Mark, Needs, Photo};
 use crate::{Result, images, render};
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, RgbImage};
@@ -13,15 +15,20 @@ use lopdf::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Deeper than any real bookmark list or form. Broken files can contain circles.
 const MAX_DEPTH: usize = 40;
 
 /// Opens a PDF. The password is empty for files that have none.
 pub fn open(path: &Path, password: &str) -> Result<Document> {
-    let bytes = images::read(path)?;
+    read(&images::read(path)?, password)
+}
+
+/// The same for a PDF that is in memory already.
+pub fn read(bytes: &[u8], password: &str) -> Result<Document> {
     let options = LoadOptions::with_password(password);
-    let doc = Document::load_mem_with_options(&bytes, options).map_err(|error| match error {
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|error| match error {
         lopdf::Error::InvalidPassword => render::LOCKED,
         lopdf::Error::Decryption(_) => render::UNKNOWN_LOCK,
         _ => render::DAMAGED,
@@ -52,6 +59,23 @@ pub fn save(mut doc: Document) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// How many bytes a PDF would have.
+pub fn saved_size(doc: &mut Document) -> u64 {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = doc.save_modern(&mut counter);
+    counter.0
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Paper {
     /// A page with the shape of the picture.
@@ -63,41 +87,63 @@ pub enum Paper {
 }
 
 impl Paper {
-    /// Paper like the first page of a PDF.
-    pub fn like(doc: &Document) -> Paper {
-        let sides = doc
-            .page_iter()
-            .next()
-            .and_then(|page| page_sides(doc, page));
-        match sides {
-            Some((w, h)) if w.min(h) >= 72.0 => Paper::Sides(w.min(h), w.max(h)),
-            _ => Paper::A4,
+    /// Paper like the first page of a PDF, which has this width and height.
+    pub fn like((width, height): (f64, f64)) -> Paper {
+        if width.min(height) >= 72.0 {
+            Paper::Sides(width.min(height), width.max(height))
+        } else {
+            Paper::A4
         }
     }
 }
 
-/// Width and height of a page in points, before it is turned.
-pub fn page_sides(doc: &Document, page: ObjectId) -> Option<(f64, f64)> {
-    let area = inherited(doc, page, b"CropBox").or_else(|| inherited(doc, page, b"MediaBox"))?;
-    let corners = doc.dereference(&area).ok()?.1.as_array().ok()?;
+/// Left, bottom, right and top of a rectangle. Files can have its corners in any order.
+fn edges(doc: &Document, corners: &Object) -> Option<[f64; 4]> {
+    let corners = doc.dereference(corners).ok()?.1.as_array().ok()?;
     let corners: Vec<f64> = corners
         .iter()
         .filter_map(|c| doc.dereference(c).ok()?.1.as_float_f64().ok())
         .collect();
     let [x1, y1, x2, y2] = corners.try_into().ok()?;
-    Some(((x2 - x1).abs(), (y2 - y1).abs()))
+    Some([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)])
 }
 
+/// The visible part of a page.
+pub fn area(doc: &Document, page: ObjectId) -> Area {
+    let edges = |key: &[u8]| edges(doc, &inherited(doc, page, key)?);
+    let [x1, y1, x2, y2] = edges(b"MediaBox").unwrap_or(LETTER);
+    let inner = edges(b"CropBox").unwrap_or([x1, y1, x2, y2]);
+    let turn = inherited(doc, page, b"Rotate")
+        .and_then(|turn| doc.dereference(&turn).ok()?.1.as_float().ok());
+    Area {
+        edges: [
+            x1.max(inner[0]),
+            y1.max(inner[1]),
+            x2.min(inner[2]),
+            y2.min(inner[3]),
+        ],
+        turn: (turn.unwrap_or(0.0) as i64).rem_euclid(360),
+    }
+}
+
+/// The size of pages that do not say how big they are.
+const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+
 /// A page for the new PDF.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct PageEdit {
-    /// Its number in the original, counted from 0.
+    /// The file it comes from, counted from 0.
+    pub file: usize,
+    /// Its number in that file, counted from 0.
     pub page: usize,
     /// How far to turn it clockwise: 0, 90, 180 or 270 degrees.
     pub turn: u16,
+    /// What was put on the page, from bottom to top.
+    pub marks: Vec<Arc<Mark>>,
 }
 
 /// A picture that is packed for a PDF.
+#[derive(Clone)]
 pub struct Picture {
     colors: Stream,
     /// 1 for gray, 3 for color.
@@ -168,6 +214,34 @@ impl Picture {
             orientation,
         })
     }
+
+    /// Width and height in pixels, when it stands upright.
+    pub fn upright_size(&self) -> (u32, u32) {
+        let sideways = matches!(
+            self.orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        );
+        if sideways {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    /// The numbers that make it stand upright, for the command `cm`.
+    pub fn upright(&self) -> String {
+        turn(self.orientation).map(|n| n.to_string()).join(" ")
+    }
+}
+
+/// Makes a PDF out of a picture, so that it can be edited like any other.
+pub fn from_picture(bytes: &[u8], paper: Paper) -> Result<Vec<u8>> {
+    let mut builder = Builder::new();
+    builder.add_picture(Picture::pack(bytes)?, paper, false);
+    builder.finish()
 }
 
 /// Builds a new PDF, page by page.
@@ -180,6 +254,9 @@ pub struct Builder {
     fields: Vec<Object>,
     field_names: HashSet<String>,
     layers: Option<Dictionary>,
+    letters: Letters,
+    /// Pictures that were put on pages. Many pages can have the same one.
+    photos: Vec<(Arc<Photo>, ObjectId)>,
 }
 
 impl Default for Builder {
@@ -201,6 +278,8 @@ impl Builder {
             fields: Vec::new(),
             field_names: HashSet::new(),
             layers: None,
+            letters: Letters::default(),
+            photos: Vec::new(),
         }
     }
 
@@ -222,13 +301,61 @@ impl Builder {
         self.add_bookmark(title, start, &children);
     }
 
-    /// Adds some pages of a PDF, in the given order.
-    pub fn add_pages(&mut self, source: &Document, chosen: &[PageEdit]) {
-        let all: Vec<ObjectId> = source.page_iter().collect();
-        let pages: Vec<(ObjectId, u16)> = chosen
-            .iter()
-            .filter_map(|edit| Some((*all.get(edit.page)?, edit.turn)))
+    /// Adds pages of several PDFs, in the given order. Every PDF comes with its title, which
+    /// becomes a bookmark if there is more than one.
+    pub fn add_pages(&mut self, sources: &[(Document, String)], chosen: &[PageEdit]) -> Result<()> {
+        let start = self.pages.len();
+        let mut files: Vec<usize> = Vec::new();
+        for edit in chosen {
+            if !files.contains(&edit.file) {
+                files.push(edit.file);
+            }
+        }
+        // One file after the other, since pages of the same file share a lot.
+        let mut places = Vec::new();
+        for &file in &files {
+            let (source, title) = sources.get(file).ok_or("A file is missing.")?;
+            let own = || {
+                chosen
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, edit)| edit.file == file)
+            };
+            let edits: Vec<&PageEdit> = own().map(|(_, edit)| edit).collect();
+            let first = self.pages.len();
+            let bookmarks = self.add_from(source, &edits)?;
+            // The new PDF keeps its title and author, unless there are several.
+            if files.len() > 1 {
+                self.doc.trailer.remove(b"Info");
+            }
+            places.extend(own().map(|(place, _)| place));
+            if files.len() > 1 {
+                self.add_bookmark(title, first, &bookmarks);
+            } else if edits.len() > 1 {
+                // A single page does not need any.
+                self.bookmarks.extend(bookmarks);
+            }
+        }
+        let mut added: Vec<(usize, Object)> = places
+            .into_iter()
+            .zip(self.pages.split_off(start))
             .collect();
+        added.sort_by_key(|(place, _)| *place);
+        self.pages.extend(added.into_iter().map(|(_, page)| page));
+        Ok(())
+    }
+
+    /// Adds some pages of one PDF. Returns its bookmarks, as far as they still lead somewhere.
+    fn add_from(&mut self, source: &Document, edits: &[&PageEdit]) -> Result<Vec<ObjectId>> {
+        let all: Vec<ObjectId> = source.page_iter().collect();
+        let mut pages: Vec<(ObjectId, u16)> = Vec::new();
+        for edit in edits {
+            let page = all
+                .get(edit.page)
+                .ok_or_else(|| format!("Page {} cannot be read.", edit.page + 1))?;
+            pages.push((*page, edit.turn));
+        }
+        let first = self.pages.len();
         let mut copier = Copier::new(source, &mut self.doc, &pages);
         // Links, forms and notes can lead to other pages. Those must not come along.
         let shown = shown_on(source, &pages);
@@ -240,10 +367,7 @@ impl Builder {
             copier.gone.extend(hidden);
         }
         copy_pages(&mut copier, &pages, self.page_tree, &mut self.pages);
-        // A single page does not need any.
-        if pages.len() > 1 {
-            self.bookmarks.extend(copier.all_bookmarks());
-        }
+        let bookmarks = copier.all_bookmarks();
         if let Ok(info) = source.trailer.get(b"Info").and_then(Object::as_reference) {
             let info = copier.reference(info);
             copier.target.trailer.set("Info", info);
@@ -256,6 +380,127 @@ impl Builder {
             &mut self.field_names,
             &mut self.layers,
         );
+        for (i, (edit, (page, _))) in edits.iter().zip(&pages).enumerate() {
+            if !edit.marks.is_empty()
+                && let Some(&Object::Reference(copy)) = self.pages.get(first + i)
+            {
+                self.put_marks(copy, area(source, *page), &edit.marks)?;
+            }
+        }
+        Ok(bookmarks)
+    }
+
+    /// Draws marks on top of a page.
+    fn put_marks(&mut self, page: ObjectId, area: Area, marks: &[Arc<Mark>]) -> Result<()> {
+        let mut needs = Needs {
+            doc: &mut self.doc,
+            letters: &mut self.letters,
+            fonts: Dictionary::new(),
+            photos: Vec::new(),
+            has_marker: false,
+        };
+        let commands: String = marks
+            .iter()
+            .map(|mark| marks::commands(mark, &mut needs))
+            .collect();
+        let Needs {
+            fonts,
+            photos,
+            has_marker,
+            ..
+        } = needs;
+        let mut resources = dictionary! { "Font" => fonts };
+        if has_marker {
+            let through = dictionary! { "Type" => "ExtGState", "BM" => "Multiply" };
+            resources.set("ExtGState", dictionary! { "M" => through });
+        }
+        let mut pictures = Dictionary::new();
+        for (i, photo) in photos.into_iter().enumerate() {
+            pictures.set(format!("P{i}"), self.photo(photo));
+        }
+        resources.set("XObject", pictures);
+        // The marks are a drawing of their own. So they cannot mix with what the page uses.
+        let (width, height) = area.size();
+        let drawing = self.doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), width.into(), height.into()],
+                "Matrix" => area.matrix().map(Object::from).to_vec(),
+                "Resources" => resources,
+            },
+            commands.into_bytes(),
+        ));
+
+        let doc = &mut self.doc;
+        // Form fields are drawn after the page, and would hide the marks. So the ones in the same
+        // place become a part of the page.
+        let fields = below(doc, page, &area, marks);
+        for field in &fields {
+            if let Ok(look) = doc
+                .get_object_mut(field.look)
+                .and_then(Object::as_stream_mut)
+            {
+                look.dict.set("Type", "XObject");
+                look.dict.set("Subtype", "Form");
+            }
+        }
+        let is_kept = |note: &Object| fields.iter().all(|field| field.note != *note);
+        self.fields.retain(is_kept);
+        let content = doc
+            .get_page_content_with_limit(page, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap_or_default();
+        let (before, after) = unsaved(&content);
+        let page_dict = doc.get_dictionary(page).map_err(|e| e.to_string())?;
+        let own = |dict: &Dictionary, key: &[u8]| {
+            let found = dict.get_deref(key, doc).and_then(Object::as_dict);
+            found.cloned().unwrap_or_default()
+        };
+        let mut resources = own(page_dict, b"Resources");
+        let mut objects = own(&resources, b"XObject");
+        let mut free = (1..).map(|n| format!("Marks{n}"));
+        let mut add = |object: ObjectId| {
+            let name = free.find(|name| !objects.has(name.as_bytes()));
+            let name = name.unwrap_or_default();
+            objects.set(name.as_str(), object);
+            name
+        };
+        let mut end = " Q".repeat(after);
+        for field in &fields {
+            let [w, h, x, y] = field.place;
+            end += &format!(" q {w} 0 0 {h} {x} {y} cm /{} Do Q", add(field.look));
+        }
+        end += &format!(" /{} Do", add(drawing));
+        resources.set("XObject", objects);
+        let notes = page_dict.get_deref(b"Annots", doc);
+        let notes = notes.and_then(Object::as_array).cloned();
+        let mut commands = |text: String| {
+            let stream = Stream::new(Dictionary::new(), text.into_bytes());
+            doc.add_object(stream)
+        };
+        let start = commands("q ".repeat(before));
+        let end = commands(end);
+        let old = doc.get_page_contents(page);
+        let contents = [vec![start], old, vec![end]].concat();
+        let contents: Vec<Object> = contents.into_iter().map(Object::from).collect();
+        let page_dict = doc.get_dictionary_mut(page).map_err(|e| e.to_string())?;
+        page_dict.set("Contents", contents);
+        page_dict.set("Resources", resources);
+        if let Ok(mut notes) = notes {
+            notes.retain(is_kept);
+            page_dict.set("Annots", notes);
+        }
+        Ok(())
+    }
+
+    /// Adds a picture for marks, or finds it if another page has it already.
+    fn photo(&mut self, photo: Arc<Photo>) -> ObjectId {
+        if let Some((_, id)) = self.photos.iter().find(|(old, _)| Arc::ptr_eq(old, &photo)) {
+            return *id;
+        }
+        let id = self.picture_object(photo.packed.clone());
+        self.photos.push((photo, id));
+        id
     }
 
     /// Adds a bookmark for the page at `index`, with others below it.
@@ -280,35 +525,7 @@ impl Builder {
 
     /// Adds a page with one picture on it.
     pub fn add_picture(&mut self, picture: Picture, paper: Paper, border: bool) {
-        let Picture {
-            mut colors,
-            channels,
-            profile,
-            mask,
-            width,
-            height,
-            orientation,
-        } = picture;
-        colors
-            .dict
-            .set("ColorSpace", self.color_space(channels, profile));
-        if let Some(mask) = mask {
-            let mask = self.doc.add_object(mask);
-            colors.dict.set("SMask", mask);
-        }
-        let picture = self.doc.add_object(colors);
-        let sideways = matches!(
-            orientation,
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        );
-        let (w, h) = if sideways {
-            (height, width)
-        } else {
-            (width, height)
-        };
+        let (w, h) = picture.upright_size();
         let (w, h) = (w as f64, h as f64);
         let border = if border { 28.0 } else { 0.0 };
         let turned = |short: f64, long: f64| if w > h { (long, short) } else { (short, long) };
@@ -327,16 +544,8 @@ impl Builder {
         let (page_w, page_h) = paper.unwrap_or((w + 2.0 * border, h + 2.0 * border));
         let (x, y) = ((page_w - w) / 2.0, (page_h - h) / 2.0);
 
-        let [a, b, c, d, e, f] = turn(orientation);
-        let content = format!(
-            "q {} {} {} {} {} {} cm /Im Do Q",
-            a * w,
-            b * h,
-            c * w,
-            d * h,
-            e * w + x,
-            f * h + y
-        );
+        let content = format!("q {w} 0 0 {h} {x} {y} cm {} cm /Im Do Q", picture.upright());
+        let picture = self.picture_object(picture);
         let content = self
             .doc
             .add_object(Stream::new(Dictionary::new(), content.into_bytes()));
@@ -348,6 +557,17 @@ impl Builder {
             "Resources" => dictionary! { "XObject" => dictionary! { "Im" => picture } },
         });
         self.pages.push(page.into());
+    }
+
+    fn picture_object(&mut self, picture: Picture) -> ObjectId {
+        let mut colors = picture.colors;
+        let space = self.color_space(picture.channels, picture.profile);
+        colors.dict.set("ColorSpace", space);
+        if let Some(mask) = picture.mask {
+            let mask = self.doc.add_object(mask);
+            colors.dict.set("SMask", mask);
+        }
+        self.doc.add_object(colors)
     }
 
     fn color_space(&mut self, channels: i64, profile: Option<Vec<u8>>) -> Object {
@@ -367,7 +587,12 @@ impl Builder {
         vec!["ICCBased".into(), profile.into()].into()
     }
 
-    pub fn finish(mut self) -> Result<Vec<u8>> {
+    pub fn finish(self) -> Result<Vec<u8>> {
+        save(self.build()?)
+    }
+
+    pub fn build(mut self) -> Result<Document> {
+        self.letters.finish(&mut self.doc)?;
         let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => self.page_tree };
         if !self.fields.is_empty() {
             self.form.set("Fields", self.fields);
@@ -390,8 +615,104 @@ impl Builder {
         let catalog = self.doc.add_object(catalog);
         self.doc.trailer.set("Root", catalog);
         self.doc.compress();
-        save(self.doc)
+        Ok(self.doc)
     }
+}
+
+/// A form field, or a note that some program put on a page.
+struct Field {
+    /// How the page mentions it.
+    note: Object,
+    /// The drawing of it.
+    look: ObjectId,
+    /// Width, height, x and y that put the drawing into its place.
+    place: [f64; 4],
+}
+
+/// Form fields and notes that are in the same place as one of the marks.
+fn below(doc: &Document, page: ObjectId, area: &Area, marks: &[Arc<Mark>]) -> Vec<Field> {
+    let notes = doc
+        .get_dictionary(page)
+        .and_then(|page| page.get_deref(b"Annots", doc))
+        .and_then(Object::as_array);
+    let marks: Vec<[f64; 4]> = marks
+        .iter()
+        .map(|mark| {
+            let frame = mark.frame();
+            area.on_paper(frame.at(0.0, 0.0), frame.at(1.0, 1.0))
+        })
+        .collect();
+    let field = |note: &Object| -> Option<Field> {
+        let dict = doc.dereference(note).ok()?.1.as_dict().ok()?;
+        const HIDDEN: i64 = 2 | 32;
+        let flags = dict.get_deref(b"F", doc).and_then(Object::as_i64);
+        if flags.unwrap_or(0) & HIDDEN != 0 {
+            return None;
+        }
+        let [x1, y1, x2, y2] = edges(doc, dict.get(b"Rect").ok()?)?;
+        let meets = |m: &[f64; 4]| m[0] < x2 && m[2] > x1 && m[1] < y2 && m[3] > y1;
+        if !marks.iter().any(meets) {
+            return None;
+        }
+        let looks = dict.get_deref(b"AP", doc).ok()?.as_dict().ok()?;
+        let mut look = doc.dereference(looks.get(b"N").ok()?).ok()?;
+        // Check boxes have a drawing for each state.
+        if let Object::Dictionary(states) = look.1 {
+            let state = dict.get(b"AS").and_then(Object::as_name).ok()?;
+            look = doc.dereference(states.get(state).ok()?).ok()?;
+        }
+        let drawing = look.1.as_stream().ok()?;
+        let [left, bottom, right, top] = edges(doc, drawing.dict.get(b"BBox").ok()?)?;
+        let matrix: Option<Vec<f64>> = drawing
+            .dict
+            .get_deref(b"Matrix", doc)
+            .and_then(Object::as_array)
+            .ok()
+            .map(|m| m.iter().filter_map(|n| n.as_float_f64().ok()).collect());
+        let m: [f64; 6] = matrix
+            .and_then(|m| m.try_into().ok())
+            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        // The box around the drawing, after its own turning, is stretched to fill the place.
+        let corners = [(left, bottom), (right, bottom), (left, top), (right, top)];
+        let xs = corners.map(|(x, y)| m[0] * x + m[2] * y + m[4]);
+        let ys = corners.map(|(x, y)| m[1] * x + m[3] * y + m[5]);
+        let range = |n: [f64; 4]| {
+            (
+                n.into_iter().fold(f64::MAX, f64::min),
+                n.into_iter().fold(f64::MIN, f64::max),
+            )
+        };
+        let ((left, right), (bottom, top)) = (range(xs), range(ys));
+        let stretch = |to: f64, from: f64| if from > 0.0 { to / from } else { 1.0 };
+        let (w, h) = (
+            stretch(x2 - x1, right - left),
+            stretch(y2 - y1, top - bottom),
+        );
+        Some(Field {
+            note: note.clone(),
+            look: look.0?,
+            place: [w, h, x1 - w * left, y1 - h * bottom],
+        })
+    };
+    notes.map_or(Vec::new(), |notes| notes.iter().filter_map(field).collect())
+}
+
+/// Pages can change where and how things are drawn, and leave it like that. This finds out how
+/// often to save the state before the page, and how often to go back afterwards.
+fn unsaved(content: &[u8]) -> (usize, usize) {
+    let (mut depth, mut lowest) = (0i64, 0i64);
+    if let Ok(content) = Content::decode(content) {
+        for operation in &content.operations {
+            match operation.operator.as_str() {
+                "q" => depth += 1,
+                "Q" => depth -= 1,
+                _ => {}
+            }
+            lowest = lowest.min(depth);
+        }
+    }
+    let before = 1 - lowest;
+    (before as usize, (before + depth) as usize)
 }
 
 /// Copies objects from one PDF to another.
@@ -603,7 +924,7 @@ fn copy_pages(
             }
         }
         if !dict.has(b"MediaBox") {
-            dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+            dict.set("MediaBox", LETTER.map(Object::from).to_vec());
         }
         if turn != 0 {
             let before = dict.get_deref(b"Rotate", source).and_then(Object::as_float);

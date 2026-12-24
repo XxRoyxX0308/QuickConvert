@@ -3,6 +3,7 @@
 use crate::drawings::thumbnail;
 use crate::job::Input;
 use crate::output::{file_name, size_label};
+use crate::pdf::{self, Paper};
 use crate::render::{LOCKED, Pages};
 use crate::theme::{self, bold, regular};
 use crate::tool::{Kind, Tool, sort_naturally};
@@ -13,8 +14,8 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use image::DynamicImage;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, LazyLock};
 
 const ROW: f32 = 74.0;
 const GAP: f32 = 8.0;
@@ -30,7 +31,8 @@ pub static READERS: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 });
 
 pub struct Item {
-    id: u64,
+    /// No other file ever gets the same one.
+    pub id: u64,
     pub path: PathBuf,
     kind: Kind,
     size: u64,
@@ -39,9 +41,13 @@ pub struct Item {
     /// What is in the password field.
     typed: String,
     pub state: State,
+    /// The open file, for tools that show its pages.
+    pub pages: Option<Arc<Pages>>,
 }
 
 pub enum State {
+    /// Images wait until it is clear how big the pages of the PDFs are.
+    Waiting,
     Reading,
     Ready {
         about: String,
@@ -65,11 +71,14 @@ struct Found {
     about: String,
     preview: ColorImage,
     password: String,
+    pages: Option<Arc<Pages>>,
 }
 
 pub struct List {
     pub items: Vec<Item>,
     next_id: u64,
+    /// Whether the tool shows the pages of the files.
+    with_pages: bool,
     /// Passwords that worked, since several files often have the same one. They are only kept
     /// until the window closes.
     passwords: Vec<String>,
@@ -81,6 +90,7 @@ impl Default for List {
         List {
             items: Vec::new(),
             next_id: 0,
+            with_pages: false,
             passwords: Vec::new(),
             answers: channel(),
         }
@@ -113,9 +123,10 @@ impl List {
             }
             self.items.clear();
         }
+        self.with_pages = tool.shows_pages();
         for path in fitting {
             // Twice the same file only makes sense where files are put together.
-            if !tool.ordered() && self.items.iter().any(|item| item.path == path) {
+            if !tool.joins() && self.items.iter().any(|item| item.path == path) {
                 continue;
             }
             let id = self.next_id;
@@ -127,15 +138,52 @@ impl List {
                 path,
                 password: String::new(),
                 typed: String::new(),
-                state: State::Reading,
+                state: State::Waiting,
+                pages: None,
             });
-            self.read(ctx, self.items.len() - 1, false);
         }
+        self.start_waiting(ctx);
         note
+    }
+
+    /// Starts reading new files. Images in the editor get pages like those of the first PDF, so
+    /// PDFs come first.
+    fn start_waiting(&mut self, ctx: &egui::Context) {
+        let waits = |item: &Item| matches!(item.state, State::Waiting);
+        for index in 0..self.items.len() {
+            let item = &self.items[index];
+            if waits(item) && (item.kind == Kind::Pdf || !self.with_pages) {
+                self.read(ctx, index, false);
+            }
+        }
+        if !self.is_reading_pdfs() {
+            for index in 0..self.items.len() {
+                if waits(&self.items[index]) {
+                    self.read(ctx, index, false);
+                }
+            }
+        }
+    }
+
+    fn is_reading_pdfs(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.kind == Kind::Pdf && matches!(item.state, State::Reading))
+    }
+
+    /// Paper for images that become pages.
+    fn paper(&self) -> Paper {
+        let mut pdfs = self.items.iter().filter(|item| item.kind == Kind::Pdf);
+        let first = pdfs.find_map(|item| item.pages.as_ref());
+        first.map_or(Paper::A4, |pages| {
+            let (width, height) = pages.size(0);
+            Paper::like((width as f64, height as f64))
+        })
     }
 
     /// Reads a file in the background, with the passwords that are known.
     fn read(&mut self, ctx: &egui::Context, index: usize, tried: bool) {
+        let paper = self.with_pages.then(|| self.paper());
         let item = &mut self.items[index];
         item.state = State::Reading;
         let (id, path, kind) = (item.id, item.path.clone(), item.kind);
@@ -146,7 +194,7 @@ impl List {
         passwords.extend(self.passwords.iter().cloned());
         let (tx, ctx) = (self.answers.0.clone(), ctx.clone());
         READERS.spawn(move || {
-            let work = std::panic::AssertUnwindSafe(|| inspect(&path, kind, &passwords));
+            let work = std::panic::AssertUnwindSafe(|| inspect(&path, kind, &passwords, paper));
             let result = std::panic::catch_unwind(work)
                 .unwrap_or_else(|_| Err("This file cannot be read.".to_owned()));
             let _ = tx.send(Answer { id, tried, result });
@@ -166,7 +214,9 @@ impl List {
                     about,
                     preview,
                     password,
+                    pages,
                 }) => {
+                    item.pages = pages;
                     if !password.is_empty() && !self.passwords.contains(&password) {
                         self.passwords.push(password.clone());
                         found_password = true;
@@ -188,6 +238,7 @@ impl List {
                 }
             }
         }
+        self.start_waiting(ctx);
     }
 
     pub fn clear(&mut self) {
@@ -203,6 +254,7 @@ impl List {
         let input = |item: &Item| Input {
             path: item.path.clone(),
             password: item.password.clone(),
+            pdf: item.pages.as_ref().map(|pages| pages.bytes.clone()),
         };
         self.items.iter().map(input).collect()
     }
@@ -221,13 +273,33 @@ impl List {
     pub fn is_reading(&self) -> bool {
         self.items
             .iter()
-            .any(|item| matches!(item.state, State::Reading))
+            .any(|item| matches!(item.state, State::Reading | State::Waiting))
+    }
+
+    /// Whether a file needs a password, or cannot be read at all.
+    pub fn has_problems(&self) -> bool {
+        self.has_locked() || self.has_broken()
     }
 
     pub fn has_broken(&self) -> bool {
         self.items
             .iter()
             .any(|item| matches!(item.state, State::Broken(_)))
+    }
+
+    /// Shows only the files that someone has to do something about.
+    pub fn draw_problems(&mut self, ui: &mut egui::Ui, tool: Tool) {
+        ui.spacing_mut().item_spacing.y = GAP;
+        let mut change = None;
+        let count = self.items.len();
+        for (index, item) in self.items.iter_mut().enumerate() {
+            if matches!(item.state, State::Locked { .. } | State::Broken(_)) {
+                let size = vec2(ui.available_width(), ROW);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                draw_row(ui, rect, item, tool, index, count, false, &mut change);
+            }
+        }
+        self.apply(ui, change);
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, tool: Tool) {
@@ -285,6 +357,10 @@ impl List {
                 None,
             );
         }
+        self.apply(ui, change);
+    }
+
+    fn apply(&mut self, ui: &egui::Ui, change: Option<Change>) {
         match change {
             Some(Change::Move(from, to)) => {
                 let item = self.items.remove(from);
@@ -296,6 +372,12 @@ impl List {
             Some(Change::Try(index)) => self.read(&ui.ctx().clone(), index, true),
             None => {}
         }
+    }
+}
+
+impl Item {
+    pub fn has_password(&self) -> bool {
+        !self.password.is_empty()
     }
 }
 
@@ -401,7 +483,7 @@ fn draw_row(
 
     let right = buttons.min_rect().left() - 10.0;
     let about = match &item.state {
-        State::Reading => "Reading...".to_owned(),
+        State::Waiting | State::Reading => "Reading...".to_owned(),
         State::Ready { about, .. } if item.password.is_empty() => {
             format!("{about}, {}", size_label(item.size))
         }
@@ -467,8 +549,10 @@ pub fn inside_folders(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     files
 }
 
-/// Finds out what to show about a file: "12 pages" or "4000 x 3000", and a preview.
-fn inspect(path: &Path, kind: Kind, passwords: &[String]) -> Result<Found> {
+/// Finds out what to show about a file: "12 pages" or "4000 x 3000", and a preview. With paper,
+/// the file stays open to show its pages, and images are put on a page of their own.
+fn inspect(path: &Path, kind: Kind, passwords: &[String], paper: Option<Paper>) -> Result<Found> {
+    let mut open = None;
     let (about, preview, password) = match kind {
         Kind::Pdf => {
             let (pages, password) = Pages::open_with_any(path, passwords)?;
@@ -479,10 +563,17 @@ fn inspect(path: &Path, kind: Kind, passwords: &[String]) -> Result<Found> {
                 format!("{count} pages")
             };
             let preview = pages.draw_small(0, PREVIEW as f32)?.into();
+            open = paper.map(|_| Arc::new(pages));
             (about, preview, password)
         }
         Kind::Image => {
-            let picture = images::decode(&images::read(path)?)?;
+            let bytes = images::read(path)?;
+            if let Some(paper) = paper {
+                let page = pdf::from_picture(&bytes, paper)?;
+                let (pages, _) = Pages::read_with_any(page, &[String::new()])?;
+                open = Some(Arc::new(pages));
+            }
+            let picture = images::decode(&bytes)?;
             let orientation = picture.orientation;
             let side = PREVIEW.min(picture.image.width().max(picture.image.height()));
             let mut small = picture.image.thumbnail(side, side);
@@ -500,6 +591,7 @@ fn inspect(path: &Path, kind: Kind, passwords: &[String]) -> Result<Found> {
         about,
         preview,
         password,
+        pages: open,
     })
 }
 

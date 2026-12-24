@@ -1,382 +1,551 @@
-//! Choosing, turning, moving and removing pages by looking at them.
+//! The main tool: puts pages of several files together, changes them, and says how to save them.
 
-use crate::Result;
-use crate::files::{READERS, to_egui};
-use crate::job::{Input, list_pages, parse_pages};
+use crate::canvas::{Act, Canvas};
+use crate::compress::Level;
+use crate::files::List;
+use crate::grid::{Change, Grid, Shown};
+use crate::job::{Split, Task, list_pages, parse_pages};
 use crate::pdf::PageEdit;
-use crate::render::Pages;
-use crate::theme::{self, regular};
-use eframe::egui::{
-    self, Align2, ColorImage, Key, Rect, Role, Sense, Stroke, StrokeKind, TextureHandle, Vec2,
-    WidgetInfo, pos2, vec2,
-};
+use crate::sheets::{Previews, Sheet, View};
+use crate::theme;
+use crate::tool::Kind;
+use eframe::egui::{self, Key, Modifiers, Pos2};
 use egui_phosphor::regular as icon;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 
-const CELL: Vec2 = vec2(142.0, 198.0);
-/// Longest side of a page preview in pixels.
-const PREVIEW: f32 = 260.0;
-/// Few pages are drawn at the same time, so that fast scrolling does not leave a long queue.
-const AT_ONCE: usize = 6;
+/// How many changes can be taken back.
+const MOST_UNDO: usize = 100;
 
-enum Answer {
-    Opened(Result<Arc<Pages>>),
-    Drawn(usize, Result<ColorImage>),
+#[derive(Clone, Copy, PartialEq)]
+pub enum Desk {
+    /// All pages next to each other.
+    Pages,
+    /// One page, to draw and write on it.
+    Draw,
 }
 
-enum Change {
-    Click(usize),
-    Turn(usize),
-    Remove(usize),
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    No,
+    EveryPage,
+    Parts,
 }
 
-/// Pages are called by their number in the original all the time, even after moving them.
+impl Cut {
+    fn name(self) -> &'static str {
+        match self {
+            Cut::No => "One PDF",
+            Cut::EveryPage => "One PDF per page",
+            Cut::Parts => "Cut into parts",
+        }
+    }
+}
+
+fn level_name(level: Option<Level>) -> &'static str {
+    match level {
+        None => "Keep the quality",
+        Some(Level::Light) => "A bit smaller",
+        Some(Level::Balanced) => "Smaller",
+        Some(Level::Strong) => "As small as possible",
+    }
+}
+
 pub struct Editor {
-    pages: Option<Arc<Pages>>,
-    /// `None` means that the page is being drawn, or cannot be drawn.
-    previews: HashMap<usize, Option<TextureHandle>>,
-    drawing: usize,
-    /// All pages that are not removed, in their new order.
-    order: Vec<PageEdit>,
-    /// Only these pages are saved. If there are none, all are.
-    chosen: BTreeSet<usize>,
+    pub desk: Desk,
+    /// The pages of the new PDF.
+    sheets: Vec<Sheet>,
+    next_id: u64,
+    /// Files whose pages were added already.
+    known: HashSet<u64>,
+    past: Vec<Vec<Sheet>>,
+    future: Vec<Vec<Sheet>>,
+    /// The name of the last change. Changes with the same name are undone together.
+    last: String,
+    /// Whether something was changed that is not saved yet.
+    pub is_unsaved: bool,
+    picked: BTreeSet<u64>,
     /// Where a selection with Shift starts.
-    anchor: usize,
-    /// The place of the page that is being dragged.
-    moving: Option<usize>,
+    anchor: u64,
+    /// The picked pages as text.
     text: String,
-    pub error: Option<String>,
-    answers: (Sender<Answer>, Receiver<Answer>),
+    error: Option<String>,
+    cut: Cut,
+    /// Where new PDFs start, as text and as places counted from 0.
+    starts: String,
+    cuts: Vec<usize>,
+    cut_error: Option<String>,
+    level: Option<Level>,
+    grid: Grid,
+    pub canvas: Canvas,
+    previews: Previews,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Editor {
+            desk: Desk::Pages,
+            sheets: Vec::new(),
+            next_id: 0,
+            known: HashSet::new(),
+            past: Vec::new(),
+            future: Vec::new(),
+            last: String::new(),
+            is_unsaved: false,
+            picked: BTreeSet::new(),
+            anchor: 0,
+            text: String::new(),
+            error: None,
+            cut: Cut::No,
+            starts: String::new(),
+            cuts: Vec::new(),
+            cut_error: None,
+            level: None,
+            grid: Grid::default(),
+            canvas: Canvas::default(),
+            previews: Previews::default(),
+        }
+    }
 }
 
 impl Editor {
-    pub fn open(ctx: &egui::Context, file: Input) -> Editor {
-        let answers = channel();
-        let (tx, ctx) = (answers.0.clone(), ctx.clone());
-        READERS.spawn(move || {
-            let pages = Pages::open(&file.path, &file.password).map(Arc::new);
-            let _ = tx.send(Answer::Opened(pages));
-            ctx.request_repaint();
-        });
-        Editor {
-            pages: None,
-            previews: HashMap::new(),
-            drawing: 0,
-            order: Vec::new(),
-            chosen: BTreeSet::new(),
-            anchor: 0,
-            moving: None,
-            text: String::new(),
-            error: None,
-            answers,
+    pub fn update(&mut self, ctx: &egui::Context, list: &List) {
+        self.previews.update(ctx);
+        if let Some(act) = self.canvas.update(ctx, &self.sheets) {
+            self.apply(act);
         }
-    }
-
-    pub fn update(&mut self, ctx: &egui::Context) {
-        while let Ok(answer) = self.answers.1.try_recv() {
-            match answer {
-                Answer::Opened(Ok(pages)) => {
-                    self.pages = Some(pages);
-                    self.start_over();
-                }
-                Answer::Opened(Err(error)) => self.error = Some(error),
-                Answer::Drawn(page, preview) => {
-                    self.drawing -= 1;
-                    let options = egui::TextureOptions::LINEAR;
-                    let load = |image| ctx.load_texture("page", image, options);
-                    self.previews.insert(page, preview.ok().map(load));
-                }
+        for (place, item) in list.items.iter().enumerate() {
+            if item.pages.is_none() || !self.known.insert(item.id) {
+                continue;
+            }
+            let new = Sheet::all_of(item, &mut self.next_id);
+            // Files can be ready in any order. Their pages go after those of the files before.
+            let before: HashSet<u64> = list.items[..place].iter().map(|item| item.id).collect();
+            let is_before = |sheet: &Sheet| before.contains(&sheet.file);
+            let at = self.sheets.iter().rposition(is_before).map_or(0, |i| i + 1);
+            let add = |sheets: &mut Vec<Sheet>| drop(sheets.splice(at..at, new));
+            if self.past.is_empty() {
+                add(&mut self.sheets);
+                self.tidy();
+            } else {
+                self.change("add", add);
             }
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.sheets.is_empty()
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.drawing > 0 || self.pages.is_none() && self.error.is_none()
+        self.previews.is_busy() || self.canvas.is_busy()
     }
 
-    /// Number of pages in the original.
-    pub fn count(&self) -> usize {
-        self.pages.as_ref().map_or(0, |pages| pages.count())
+    pub fn sheets(&self) -> &[Sheet] {
+        &self.sheets
     }
 
-    /// The pages to save.
-    pub fn result(&self) -> Vec<PageEdit> {
-        let stays = |edit: &&PageEdit| self.chosen.is_empty() || self.chosen.contains(&edit.page);
-        self.order.iter().filter(stays).copied().collect()
+    /// Changes the pages in a way that can be undone. Without a name, it is undone on its own.
+    fn change(&mut self, name: &str, work: impl FnOnce(&mut Vec<Sheet>)) {
+        if name.is_empty() || name != self.last {
+            self.past.push(self.sheets.clone());
+            if self.past.len() > MOST_UNDO {
+                self.past.remove(0);
+            }
+        }
+        self.last = name.to_owned();
+        self.future.clear();
+        self.is_unsaved = true;
+        work(&mut self.sheets);
+        self.tidy();
     }
 
-    /// Whether the pages are still all there, just as they were.
-    pub fn is_unchanged(&self) -> bool {
-        self.result() == untouched(self.count())
+    /// Makes everything fit that depends on which pages there are.
+    fn tidy(&mut self) {
+        let ids: HashSet<u64> = self.sheets.iter().map(|sheet| sheet.id).collect();
+        self.picked.retain(|id| ids.contains(id));
+        self.write_field();
+        self.read_starts();
     }
 
-    fn start_over(&mut self) {
-        self.order = untouched(self.count());
-        self.choose(BTreeSet::new());
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
     }
 
-    fn choose(&mut self, pages: BTreeSet<usize>) {
-        self.chosen = pages;
-        self.text = list_pages(&self.chosen.iter().copied().collect::<Vec<_>>());
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        self.finish_typing();
+        if let Some(sheets) = self.past.pop() {
+            self.future
+                .push(std::mem::replace(&mut self.sheets, sheets));
+            self.after_undo();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.finish_typing();
+        if let Some(sheets) = self.future.pop() {
+            self.past.push(std::mem::replace(&mut self.sheets, sheets));
+            self.after_undo();
+        }
+    }
+
+    fn after_undo(&mut self) {
+        self.last.clear();
+        self.is_unsaved = self.can_undo();
+        self.canvas.deselect();
+        self.tidy();
+    }
+
+    fn apply(&mut self, act: Act) {
+        match act {
+            Act::Marks(id, marks, name) => self.change(&name, |sheets| {
+                if let Some(sheet) = sheets.iter_mut().find(|sheet| sheet.id == id) {
+                    sheet.marks = marks;
+                }
+            }),
+            Act::Everywhere(id, mark) => self.change("", |sheets| {
+                let Some(from) = sheets.iter().find(|sheet| sheet.id == id).cloned() else {
+                    return;
+                };
+                let seen = View::new(&from, Pos2::ZERO, 1.0);
+                for sheet in sheets.iter_mut().filter(|sheet| sheet.id != id) {
+                    // Measured from the upper left corner, as the pages are seen.
+                    let new = View::new(sheet, Pos2::ZERO, 1.0);
+                    let shift = new.rect.min - seen.rect.min;
+                    let place = |at| new.to_page(seen.to_screen(at) + shift);
+                    let turn = (from.turn + 360 - sheet.turn) % 360;
+                    sheet.marks.push(Arc::new(mark.moved(place, turn)));
+                }
+            }),
+        }
+    }
+
+    /// Takes over text that is still being typed.
+    pub fn finish_typing(&mut self) {
+        if let Some(act) = self.canvas.finish_typing(&self.sheets) {
+            self.apply(act);
+        }
+    }
+
+    /// Whether files that are dropped now go on the page, instead of becoming new pages.
+    pub fn takes_photos<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        let is_photo = |path: &PathBuf| Kind::of(path) == Some(Kind::Image);
+        self.desk == Desk::Draw && !self.is_empty() && paths.into_iter().all(is_photo)
+    }
+
+    fn places(&self, sheets: &BTreeSet<u64>) -> Vec<usize> {
+        let is_there = |&place: &usize| sheets.contains(&self.sheets[place].id);
+        (0..self.sheets.len()).filter(is_there).collect()
+    }
+
+    fn pick(&mut self, pages: BTreeSet<u64>) {
+        self.picked = pages;
+        self.write_field();
+    }
+
+    fn write_field(&mut self) {
+        self.text = list_pages(&self.places(&self.picked));
         self.error = None;
     }
 
     fn read_field(&mut self) {
-        let pages = parse_pages(&self.text, self.count()).and_then(|pages| {
-            let is_there = |page: &usize| self.order.iter().any(|edit| edit.page == *page);
-            match pages.iter().find(|page| !is_there(page)) {
-                Some(page) => Err(format!("You removed page {}", page + 1)),
-                None => Ok(pages),
-            }
-        });
-        match pages {
-            Ok(pages) => {
-                self.chosen = pages.into_iter().collect();
+        match parse_pages(&self.text, self.sheets.len()) {
+            Ok(places) => {
+                self.picked = places.iter().map(|&place| self.sheets[place].id).collect();
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
         }
     }
 
+    fn read_starts(&mut self) {
+        match parse_pages(&self.starts, self.sheets.len()) {
+            Ok(places) => {
+                self.cuts = places.into_iter().filter(|&place| place > 0).collect();
+                self.cut_error = None;
+            }
+            Err(error) => self.cut_error = Some(error),
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        if self.sheets.is_empty() {
+            return;
+        }
+        if ui.is_enabled() && !ui.ctx().text_edit_focused() {
+            self.keys(ui);
+        }
+        if self.desk == Desk::Draw {
+            if let Some(act) = self.canvas.draw(ui, &self.sheets, &mut self.previews) {
+                self.apply(act);
+            }
+            return;
+        }
+        let shown = Shown {
+            sheets: &self.sheets,
+            picked: &self.picked,
+            cuts: match self.cut {
+                Cut::Parts => &self.cuts,
+                _ => &[],
+            },
+            editing: true,
+        };
+        match self.grid.draw(ui, &mut self.previews, &shown) {
+            Some(Change::Click(place)) => self.click(place, ui.input(|i| i.modifiers.shift)),
+            Some(Change::Open(place)) => {
+                self.canvas.show(self.sheets[place].id);
+                self.desk = Desk::Draw;
+            }
+            Some(Change::Turn(place)) => self.turn(BTreeSet::from([self.sheets[place].id]), 90),
+            Some(Change::Remove(place)) => self.change("", |sheets| drop(sheets.remove(place))),
+            Some(Change::Move(from, gap)) => self.move_to(from, gap),
+            None => {}
+        }
+    }
+
+    fn keys(&mut self, ui: &egui::Ui) {
+        let pressed = |modifiers, key| ui.input_mut(|i| i.consume_key(modifiers, key));
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || pressed(Modifiers::COMMAND, Key::Y)
+        {
+            self.redo();
+        } else if pressed(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        }
+        if self.desk == Desk::Pages {
+            if pressed(Modifiers::COMMAND, Key::A) {
+                self.pick(self.sheets.iter().map(|sheet| sheet.id).collect());
+            } else if !self.picked.is_empty()
+                && !self.grid.is_moving()
+                && pressed(Modifiers::NONE, Key::Escape)
+            {
+                self.pick(BTreeSet::new());
+            } else if pressed(Modifiers::NONE, Key::Delete) && self.can_remove() {
+                self.remove_picked();
+            }
+        }
+    }
+
+    fn click(&mut self, place: usize, shift: bool) {
+        let id = self.sheets[place].id;
+        let mut picked = self.picked.clone();
+        let start = self.sheets.iter().position(|sheet| sheet.id == self.anchor);
+        if shift && let Some(start) = start {
+            let range = &self.sheets[start.min(place)..=start.max(place)];
+            picked.extend(range.iter().map(|sheet| sheet.id));
+        } else if !picked.remove(&id) {
+            picked.insert(id);
+        }
+        self.anchor = id;
+        self.pick(picked);
+    }
+
+    fn turn(&mut self, pages: BTreeSet<u64>, by: u16) {
+        self.change("", |sheets| {
+            let chosen = sheets.iter_mut().filter(|sheet| pages.contains(&sheet.id));
+            chosen.for_each(|sheet| sheet.turn = (sheet.turn + by) % 360);
+        });
+    }
+
+    fn can_remove(&self) -> bool {
+        !self.picked.is_empty() && self.picked.len() < self.sheets.len()
+    }
+
+    fn remove_picked(&mut self) {
+        let picked = std::mem::take(&mut self.picked);
+        self.change("", |sheets| {
+            sheets.retain(|sheet| !picked.contains(&sheet.id))
+        });
+    }
+
+    /// Moves a page to a gap between two others. If it is picked, all picked pages come along.
+    fn move_to(&mut self, from: usize, gap: usize) {
+        let id = self.sheets[from].id;
+        let moving = if self.picked.contains(&id) {
+            self.picked.clone()
+        } else {
+            BTreeSet::from([id])
+        };
+        let is_moving = |sheet: &Sheet| moving.contains(&sheet.id);
+        let before = self.sheets[..gap].iter().filter(|sheet| !is_moving(sheet));
+        let at = before.count();
+        let (moved, mut order): (Vec<Sheet>, Vec<Sheet>) =
+            self.sheets.iter().cloned().partition(is_moving);
+        order.splice(at..at, moved);
+        let same = order.iter().map(|sheet| sheet.id);
+        if !same.eq(self.sheets.iter().map(|sheet| sheet.id)) {
+            self.change("", |sheets| *sheets = order);
+        }
+    }
+
     /// The settings next to the pages.
     pub fn draw_options(&mut self, ui: &mut egui::Ui) {
-        let label = ui.label(theme::strong("Pages to keep"));
-        let field = egui::TextEdit::singleline(&mut self.text)
-            .hint_text("All, or for example 1-3, 5")
-            .margin(egui::Margin::symmetric(10, 7))
-            .desired_width(f32::INFINITY);
+        if self.sheets.is_empty() {
+            return;
+        }
+        if self.desk == Desk::Draw {
+            if let Some(act) = self.canvas.draw_options(ui, &self.sheets) {
+                self.apply(act);
+            }
+            return;
+        }
+        let all = self.picked.is_empty();
+        let title = match self.picked.len() {
+            0 => "All pages".to_owned(),
+            1 => "1 page picked".to_owned(),
+            n => format!("{n} pages picked"),
+        };
+        let label = ui.label(theme::strong(title));
+        let field = theme::text_field(&mut self.text, "Pick pages, such as 1-3, 5");
         if ui.add(field).labelled_by(label.id).changed() {
             self.read_field();
         }
         if let Some(error) = &self.error {
             ui.label(egui::RichText::new(error).color(theme::ALERT).size(13.5));
         }
-        ui.add_space(4.0);
-        ui.label(theme::strong("Turn all pages"));
+        let half = (ui.available_width() - 8.0) / 2.0;
+        let wide = |ui: &mut egui::Ui, symbol: &str, name: &str, enabled: bool| {
+            let button = egui::Button::new(format!("{symbol}  {name}"));
+            ui.add_enabled(enabled, button.min_size(egui::vec2(half, 36.0)))
+        };
         ui.horizontal(|ui| {
-            for (symbol, name, turn) in [
-                (icon::ARROW_COUNTER_CLOCKWISE, "Left", 270),
-                (icon::ARROW_CLOCKWISE, "Right", 90),
+            for (symbol, name, by) in [
+                (icon::ARROW_COUNTER_CLOCKWISE, "Turn left", 270),
+                (icon::ARROW_CLOCKWISE, "Turn right", 90),
             ] {
-                if theme::button(ui, &format!("{symbol}  {name}")).clicked() {
-                    for edit in &mut self.order {
-                        edit.turn = (edit.turn + turn) % 360;
-                    }
+                if wide(ui, symbol, name, true).clicked() {
+                    let pages = self.sheets.iter().map(|sheet| sheet.id);
+                    let pages = pages.filter(|id| all || self.picked.contains(id));
+                    self.turn(pages.collect(), by);
                 }
-            }
-            let is_changed = !self.is_unchanged() || self.error.is_some();
-            let undo = ui.add_enabled_ui(is_changed, |ui| theme::button(ui, "Undo all"));
-            if undo.inner.clicked() {
-                self.start_over();
             }
         });
+        ui.horizontal(|ui| {
+            if wide(ui, icon::TRASH, "Remove", self.can_remove()).clicked() {
+                self.remove_picked();
+            }
+            let keep = wide(ui, icon::CHECK, "Keep these", self.can_remove());
+            if keep.on_hover_text("Remove all other pages").clicked() {
+                let picked = std::mem::take(&mut self.picked);
+                self.change("", |sheets| {
+                    sheets.retain(|sheet| picked.contains(&sheet.id))
+                });
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(theme::soft(
+            "Click pages to pick them, and drag them to change the order. Double-click a page to draw or write on it.",
+        ));
     }
 
-    /// All pages, to click and drag.
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
-        let Some(pages) = self.pages.clone() else {
-            ui.centered_and_justified(|ui| ui.spinner());
-            return;
-        };
-        let columns = ((ui.available_width() / CELL.x) as usize).max(1);
-        let rows = self.order.len().div_ceil(columns);
-        let free = (ui.available_width() - columns as f32 * CELL.x).max(0.0);
-        let left = ui.max_rect().left() + free / 2.0;
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let mut change = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show_rows(ui, CELL.y, rows, |ui, shown| {
-                let mut top = ui.cursor().top();
-                for row in shown {
-                    let size = vec2(ui.available_width(), CELL.y);
-                    let (line, _) = ui.allocate_exact_size(size, Sense::hover());
-                    top = line.top() - row as f32 * CELL.y;
-                    for place in row * columns..((row + 1) * columns).min(self.order.len()) {
-                        let corner = pos2(left + (place % columns) as f32 * CELL.x, line.top());
-                        let cell = Rect::from_min_size(corner, CELL).shrink(5.0);
-                        self.draw_page(ui, cell, &pages, place, &mut change);
-                    }
-                }
-                self.drag(ui, pos2(left, top), columns, rows);
+    /// What to do with the pages when they are saved.
+    pub fn draw_finish(&mut self, ui: &mut egui::Ui) {
+        let row =
+            |ui: &mut egui::Ui, name: &str, chosen: &str, list: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    let size = egui::vec2(74.0, 34.0);
+                    let left = egui::Layout::left_to_right(egui::Align::Center);
+                    let label = ui.allocate_ui_with_layout(size, left, |ui| {
+                        ui.set_min_width(size.x);
+                        ui.label(theme::strong(name))
+                    });
+                    let label = label.inner;
+                    let response = egui::ComboBox::from_id_salt(name)
+                        .width(ui.available_width())
+                        .selected_text(chosen)
+                        .show_ui(ui, list);
+                    response.response.labelled_by(label.id);
+                });
+            };
+        row(ui, "Split", self.cut.name(), &mut |ui| {
+            for cut in [Cut::No, Cut::EveryPage, Cut::Parts] {
+                ui.selectable_value(&mut self.cut, cut, cut.name());
+            }
+        });
+        if self.cut == Cut::Parts {
+            let field = theme::text_field(&mut self.starts, "New PDFs start at page, such as 4, 9");
+            let response = ui.add(field);
+            response.widget_info(|| {
+                let mut info = egui::WidgetInfo::new(egui::Role::TextInput);
+                info.label = Some("New PDFs start at page".to_owned());
+                info
             });
-        match change {
-            Some(Change::Click(place)) => {
-                let page = self.order[place].page;
-                let mut chosen = self.chosen.clone();
-                let start = self.order.iter().position(|edit| edit.page == self.anchor);
-                if ui.input(|i| i.modifiers.shift)
-                    && let Some(start) = start
-                {
-                    let range = &self.order[start.min(place)..=start.max(place)];
-                    chosen.extend(range.iter().map(|edit| edit.page));
-                } else if !chosen.remove(&page) {
-                    chosen.insert(page);
-                }
-                self.anchor = page;
-                self.choose(chosen);
+            if response.changed() {
+                self.read_starts();
             }
-            Some(Change::Turn(place)) => {
-                let turn = &mut self.order[place].turn;
-                *turn = (*turn + 90) % 360;
-            }
-            Some(Change::Remove(place)) => {
-                let page = self.order.remove(place).page;
-                let mut chosen = self.chosen.clone();
-                chosen.remove(&page);
-                self.choose(chosen);
-            }
-            None => {}
-        }
-    }
-
-    /// Shows where a dragged page would go, and moves it there when the mouse lets go.
-    /// The page itself can be out of sight by then, so this does not depend on it.
-    fn drag(&mut self, ui: &mut egui::Ui, corner: egui::Pos2, columns: usize, rows: usize) {
-        let Some(from) = self.moving else { return };
-        let (pointer, is_down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
-        let (Some(pointer), false) = (pointer, ui.input(|i| i.key_pressed(Key::Escape))) else {
-            self.moving = None;
-            return;
-        };
-        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
-        // The gap between two pages that is closest to the pointer.
-        let at = (pointer - corner) / CELL;
-        let row = at.y.floor().clamp(0.0, rows.saturating_sub(1) as f32) as usize;
-        let column = at.x.round().clamp(0.0, columns as f32) as usize;
-        let gap = (row * columns + column).min(self.order.len());
-        let to = if gap > from { gap - 1 } else { gap };
-        if to != from {
-            let column = gap - row * columns;
-            let bar = corner + vec2(column as f32 * CELL.x, row as f32 * CELL.y);
-            let stroke = Stroke::new(3.0, theme::CARBON);
-            ui.painter()
-                .vline(bar.x, bar.y + 6.0..=bar.y + CELL.y - 6.0, stroke);
-        }
-        if !is_down {
-            let edit = self.order.remove(from);
-            self.order.insert(to, edit);
-            self.moving = None;
-            return;
-        }
-        // Scrolls when the pointer gets close to the upper or lower end.
-        ui.scroll_to_rect(Rect::from_center_size(pointer, vec2(1.0, 90.0)), None);
-        ui.ctx().request_repaint();
-    }
-
-    fn draw_page(
-        &mut self,
-        ui: &mut egui::Ui,
-        cell: Rect,
-        pages: &Arc<Pages>,
-        place: usize,
-        change: &mut Option<Change>,
-    ) {
-        let PageEdit { page, turn } = self.order[place];
-        let id = ui.scope_id().with(("page", page));
-        let response = ui.interact(cell, id, Sense::click_and_drag());
-        let chosen = self.chosen.contains(&page);
-        let name = format!("Page {}", page + 1);
-        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, chosen, &name));
-        if response.clicked() {
-            *change = Some(Change::Click(place));
-        }
-        if response.drag_started() {
-            self.moving = Some(place);
-        }
-        self.request_preview(ui.ctx(), pages, page);
-
-        let is_moving = self.moving == Some(place);
-        let painter = ui.painter();
-        let stroke = |width| Stroke::new(width, theme::CARBON);
-        if chosen {
-            painter.rect(cell, 8, theme::CARBON_WASH, stroke(2.0), StrokeKind::Inside);
-        } else if response.hovered() || is_moving {
-            painter.rect_stroke(cell, 8, stroke(1.0), StrokeKind::Inside);
-        }
-
-        let room = Rect::from_min_max(cell.min + vec2(9.0, 9.0), cell.max - vec2(9.0, 34.0));
-        let (width, height) = pages.size(page);
-        let lying = turn % 180 != 0;
-        let (width, height) = if lying {
-            (height, width)
-        } else {
-            (width, height)
-        };
-        let size = vec2(width, height) * (room.width() / width).min(room.height() / height);
-        let sheet = Rect::from_center_size(room.center(), size);
-        let edge = Stroke::new(1.0, theme::LINE);
-        painter.rect(sheet, 0, theme::SHEET, edge, StrokeKind::Outside);
-        if let Some(Some(preview)) = self.previews.get(&page) {
-            // Turning happens around the middle, after the page was put there as it is.
-            let size = if lying { vec2(size.y, size.x) } else { size };
-            let strength = if is_moving { 0.35 } else { 1.0 };
-            egui::Image::new(preview)
-                .tint(egui::Color32::WHITE.gamma_multiply(strength))
-                .rotate((turn as f32).to_radians(), Vec2::splat(0.5))
-                .paint_at(ui, Rect::from_center_size(room.center(), size));
-        }
-        if chosen {
-            let corner = cell.right_top() + vec2(-15.0, 15.0);
-            crate::drawings::check(ui.painter(), corner, 10.0, theme::CARBON);
-        }
-
-        let below = cell.bottom() - 17.0;
-        let color = if chosen {
-            theme::CARBON
-        } else {
-            theme::INK_SOFT
-        };
-        let middle = pos2(cell.center().x, below);
-        ui.painter().text(
-            middle,
-            Align2::CENTER_CENTER,
-            page + 1,
-            regular(14.0),
-            color,
-        );
-        let spot = |x: f32| Rect::from_center_size(pos2(x, below), Vec2::splat(26.0));
-        let turn_name = format!("Turn page {}", page + 1);
-        if theme::icon_button_at(
-            ui,
-            spot(cell.left() + 19.0),
-            icon::ARROW_CLOCKWISE,
-            &turn_name,
-        )
-        .clicked()
-        {
-            *change = Some(Change::Turn(place));
-        }
-        // There has to be something left to save.
-        if self.order.len() > 1 {
-            let remove_name = format!("Remove page {}", page + 1);
-            if theme::icon_button_at(ui, spot(cell.right() - 19.0), icon::X, &remove_name).clicked()
-            {
-                *change = Some(Change::Remove(place));
+            if let Some(error) = &self.cut_error {
+                ui.label(egui::RichText::new(error).color(theme::ALERT).size(13.5));
             }
         }
-        theme::focus_ring(ui, &response);
-    }
-
-    fn request_preview(&mut self, ctx: &egui::Context, pages: &Arc<Pages>, page: usize) {
-        if self.previews.contains_key(&page) || self.drawing >= AT_ONCE {
-            return;
-        }
-        self.drawing += 1;
-        self.previews.insert(page, None);
-        let (tx, ctx, pages) = (self.answers.0.clone(), ctx.clone(), pages.clone());
-        READERS.spawn(move || {
-            let preview = pages
-                .draw_small(page, PREVIEW)
-                .map(|image| to_egui(&image.into()));
-            let _ = tx.send(Answer::Drawn(page, preview));
-            ctx.request_repaint();
+        row(ui, "Compress", level_name(self.level), &mut |ui| {
+            for level in [
+                None,
+                Some(Level::Light),
+                Some(Level::Balanced),
+                Some(Level::Strong),
+            ] {
+                ui.selectable_value(&mut self.level, level, level_name(level));
+            }
         });
     }
-}
 
-fn untouched(count: usize) -> Vec<PageEdit> {
-    (0..count).map(|page| PageEdit { page, turn: 0 }).collect()
+    /// Whether saving would only make a copy of the file.
+    fn is_plain_copy(&self, list: &List) -> bool {
+        let [item] = list.items.as_slice() else {
+            return false;
+        };
+        let same = |(place, sheet): (usize, &Sheet)| sheet.page == place && sheet.is_untouched();
+        let is_whole = item
+            .pages
+            .as_ref()
+            .is_some_and(|pages| pages.count() == self.sheets.len());
+        let opens = !item.has_password() && Kind::of(&item.path) == Some(Kind::Pdf);
+        let is_kept = self.cut == Cut::No && self.level.is_none();
+        opens && is_whole && is_kept && self.sheets.iter().enumerate().all(same)
+    }
+
+    /// What to do, or what is still missing.
+    pub fn task(&self, list: &List) -> Result<Task, &'static str> {
+        let split = match self.cut {
+            Cut::No => None,
+            Cut::EveryPage => Some(Split::EveryPage),
+            Cut::Parts if self.cut_error.is_some() => return Err("Check the page numbers."),
+            Cut::Parts if self.cuts.is_empty() => return Err("Say where a new PDF starts."),
+            Cut::Parts => Some(Split::At(self.cuts.clone())),
+        };
+        if self.is_plain_copy(list) && !self.canvas.is_typing() {
+            return Err("Nothing is changed yet.");
+        }
+        let file = |sheet: &Sheet| list.items.iter().position(|item| item.id == sheet.file);
+        let edit = |sheet: &Sheet| {
+            Some(PageEdit {
+                file: file(sheet)?,
+                page: sheet.page,
+                turn: sheet.turn,
+                marks: sheet.marks.clone(),
+            })
+        };
+        Ok(Task::Edit {
+            pages: self.sheets.iter().filter_map(edit).collect(),
+            split,
+            level: self.level,
+        })
+    }
+
+    pub fn button(&self) -> String {
+        let count = match self.cut {
+            Cut::No => 1,
+            Cut::EveryPage => self.sheets.len(),
+            Cut::Parts => self.cuts.len() + 1,
+        };
+        match count {
+            0 | 1 => "Save PDF".to_owned(),
+            _ => format!("Save {count} PDFs"),
+        }
+    }
 }

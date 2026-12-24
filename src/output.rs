@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct Output {
-    folder: PathBuf,
+    pub folder: PathBuf,
     /// The folder made for this job, if it needed one.
     made_folder: Option<PathBuf>,
     made: Mutex<Vec<PathBuf>>,

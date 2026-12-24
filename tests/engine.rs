@@ -7,10 +7,12 @@ use image::{DynamicImage, RgbImage};
 use lopdf::{Document, Object, Stream, decode_text_string, dictionary};
 use quickconvert::compress::Level;
 use quickconvert::images::{self, Format};
-use quickconvert::job::{Input, Outcome, Progress, Running, Task, run};
+use quickconvert::job::{Input, Outcome, Progress, Running, Split, Task, run};
+use quickconvert::marks::{self, Mark, Photo};
 use quickconvert::pdf::{PageEdit, Paper};
 use quickconvert::render::{Cache, Pages};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn go(task: Task, files: &[PathBuf], folder: &Path) -> quickconvert::Result<Outcome> {
     go_with(task, files, "", folder)
@@ -26,15 +28,29 @@ fn go_with(
     let input = |path: &PathBuf| Input {
         path: path.clone(),
         password: password.to_owned(),
+        pdf: None,
     };
     let files: Vec<Input> = files.iter().map(input).collect();
     run(&task, &files, folder, &Progress::default())
 }
 
-/// Pages as they are, counted from 0.
-fn keep(pages: impl IntoIterator<Item = usize>) -> Vec<PageEdit> {
-    let edit = |page| PageEdit { page, turn: 0 };
-    pages.into_iter().map(edit).collect()
+/// A page of a file, both counted from 0, and how far to turn it.
+fn edit(file: usize, page: usize, turn: u16) -> PageEdit {
+    PageEdit {
+        file,
+        page,
+        turn,
+        marks: Vec::new(),
+    }
+}
+
+/// Puts pages into one PDF, without anything else.
+fn put_together(pages: Vec<PageEdit>) -> Task {
+    Task::Edit {
+        pages,
+        split: None,
+        level: None,
+    }
 }
 
 fn open(path: &Path) -> Pages {
@@ -190,12 +206,7 @@ fn taken_pages_bring_nothing_else_along() {
     let dir = folder("take");
     let file = dir.join("r.pdf");
     report(&file, "r", &[RED, GREEN, BLUE, RED]);
-    let outcome = go(
-        Task::EditPages(keep([1, 3])),
-        std::slice::from_ref(&file),
-        &dir,
-    )
-    .unwrap();
+    let outcome = go(Task::TakeOut(vec![1, 3]), std::slice::from_ref(&file), &dir).unwrap();
     assert_eq!(outcome.files, [dir.join("r pages 2, 4.pdf")]);
     assert_colors(&outcome.files[0], &[GREEN, RED]);
 
@@ -222,7 +233,7 @@ fn taken_pages_bring_nothing_else_along() {
     assert_eq!(link_target(&doc, 0), Some(1));
 
     // The link goes to a page that is not there any more.
-    let outcome = go(Task::EditPages(keep([0])), &[file], &dir).unwrap();
+    let outcome = go(Task::TakeOut(vec![0]), &[file], &dir).unwrap();
     assert_eq!(outcome.files, [dir.join("r page 1.pdf")]);
     assert_eq!(
         link_target(&Document::load(&outcome.files[0]).unwrap(), 0),
@@ -235,10 +246,8 @@ fn pages_are_moved_and_turned() {
     let dir = folder("edit");
     let file = dir.join("r.pdf");
     report(&file, "r", &[RED, GREEN, BLUE]);
-    let edit = |page, turn| PageEdit { page, turn };
-    // All pages are still there, so nothing is lost but the order.
-    let pages = vec![edit(2, 90), edit(0, 0), edit(1, 270)];
-    let outcome = go(Task::EditPages(pages), &[file], &dir).unwrap();
+    let pages = vec![edit(0, 2, 90), edit(0, 0, 0), edit(0, 1, 270)];
+    let outcome = go(put_together(pages), &[file], &dir).unwrap();
     let edited = outcome.files[0].clone();
     assert_eq!(edited, dir.join("r edited.pdf"));
     let sizes: Vec<_> = (0..3).map(|i| open(&edited).size(i)).collect();
@@ -257,11 +266,11 @@ fn pages_are_moved_and_turned() {
     assert_eq!(bookmarks(&doc), expected);
     assert_eq!([0, 1, 2].map(|page| link_target(&doc, page)), [Some(0); 3]);
 
-    // Turning adds to what is there already. The name says which pages were kept.
-    let pages = vec![edit(2, 270), edit(0, 180)];
-    let outcome = go(Task::EditPages(pages), &[edited], &dir).unwrap();
+    // Turning adds to what is there already.
+    let pages = vec![edit(0, 2, 270), edit(0, 0, 180)];
+    let outcome = go(put_together(pages), &[edited], &dir).unwrap();
     let twice = &outcome.files[0];
-    assert_eq!(twice, &dir.join("r edited pages 3, 1.pdf"));
+    assert_eq!(twice, &dir.join("r edited edited.pdf"));
     assert_colors(twice, &[GREEN, BLUE]);
     assert_eq!(open(twice).size(0), (300.0, 400.0));
     // The chapter was about a page that is gone, so it is only a heading now.
@@ -342,8 +351,9 @@ fn locked_files_work_with_their_password() {
         // All other tools can use the file as well, and say that the result is open.
         for task in [
             Task::Merge,
-            Task::EditPages(keep([1])),
-            Task::EveryPage(keep([0, 1])),
+            put_together(vec![edit(0, 1, 0)]),
+            Task::TakeOut(vec![1]),
+            Task::Split(Split::EveryPage),
         ] {
             let outcome = go_with(task.clone(), locked, "sesame 123", &dir).unwrap();
             assert_eq!(
@@ -375,13 +385,351 @@ fn every_page_gets_its_own_file() {
     let file = dir.join("r.pdf");
     let colors: Vec<[u8; 3]> = [RED, GREEN, BLUE].into_iter().cycle().take(11).collect();
     report(&file, "r", &colors);
-    let outcome = go(Task::EveryPage(keep(0..11)), &[file], &dir).unwrap();
+    let outcome = go(Task::Split(Split::EveryPage), &[file], &dir).unwrap();
     assert_eq!(names(&dir), ["r pages", "r.pdf"]);
     assert_eq!(outcome.files.len(), 11);
     assert_eq!(outcome.files[8], dir.join("r pages").join("r page 09.pdf"));
     for (file, color) in outcome.files.iter().zip(colors) {
         assert_colors(file, &[color]);
     }
+}
+
+#[test]
+fn a_pdf_is_cut_into_parts() {
+    let dir = folder("parts");
+    let file = dir.join("r.pdf");
+    report(&file, "r", &[RED, GREEN, BLUE, RED, GREEN]);
+    let outcome = go(Task::Split(Split::At(vec![1, 4])), &[file], &dir).unwrap();
+    let part = |n| dir.join("r parts").join(format!("r part {n}.pdf"));
+    assert_eq!(outcome.files, [part(1), part(2), part(3)]);
+    assert_colors(&part(1), &[RED]);
+    assert_colors(&part(2), &[GREEN, BLUE, RED]);
+    assert_colors(&part(3), &[GREEN]);
+    // Nothing of the other parts is hidden inside.
+    let text = all_text(&part(2));
+    assert!(text.contains("Secret 1") && text.contains("Secret 3"));
+    assert!(!text.contains("Secret 0") && !text.contains("Secret 4"));
+}
+
+#[test]
+fn pages_of_several_files_are_put_together() {
+    let dir = folder("together");
+    let (a, b, c) = (dir.join("a.pdf"), dir.join("b.pdf"), dir.join("c.pdf"));
+    report(&a, "a", &[RED, GREEN]);
+    report(&b, "b", &[BLUE, RED, GREEN]);
+    report(&c, "c", &[WHITE]);
+    // Pages of the files take turns, and one file is not used at all.
+    let pages = vec![edit(1, 0, 0), edit(0, 1, 90), edit(1, 2, 0), edit(0, 0, 0)];
+    let files = [a, b, c];
+    let outcome = go(put_together(pages.clone()), &files, &dir).unwrap();
+    let new = &outcome.files[0];
+    assert_eq!(new, &dir.join("b edited.pdf"));
+    assert_colors(new, &[BLUE, GREEN, GREEN, RED]);
+    assert_eq!(open(new).size(1), (400.0, 300.0));
+    let text = all_text(new);
+    assert!(text.contains("Secret 2 of b") && !text.contains("Secret 1 of b"));
+    assert!(!text.contains(" of c"));
+    let doc = Document::load(new).unwrap();
+    let outer: Vec<_> = bookmarks(&doc)
+        .into_iter()
+        .filter(|(title, _)| !title.starts_with(' '))
+        .collect();
+    let expected = [("b".to_owned(), Some(0)), ("a".to_owned(), Some(1))];
+    assert_eq!(outer, expected);
+    // Links still lead to the last page of their own file, which is there in both cases.
+    let links: Vec<_> = (0..4).map(|page| link_target(&doc, page)).collect();
+    assert_eq!(links, [Some(2), Some(1), Some(2), Some(1)]);
+    assert_eq!(
+        field_names(&doc),
+        ["field0", "field2", "field0 2", "field1"]
+    );
+
+    // The same with splitting.
+    let task = Task::Edit {
+        pages,
+        split: Some(Split::At(vec![3])),
+        level: None,
+    };
+    let outcome = go(task, &files, &dir).unwrap();
+    assert_colors(&outcome.files[0], &[BLUE, GREEN, GREEN]);
+    assert_colors(&outcome.files[1], &[RED]);
+    assert_eq!(outcome.files[1], dir.join("b parts").join("b part 2.pdf"));
+}
+
+#[test]
+fn edited_pages_can_be_compressed() {
+    let dir = folder("edit and compress");
+    let (scan, plain) = (dir.join("scan.pdf"), dir.join("plain.pdf"));
+    let content = "q 400 0 0 300 50 450 cm /Photo Do Q";
+    let picture = jpg_stream(&photo(2400, 1800));
+    page_with(&scan, content, vec![("Photo", picture)]);
+    page_with(&plain, "0 0 9 9 re f", vec![]);
+    let task = |file| Task::Edit {
+        pages: vec![edit(file, 0, 0)],
+        split: None,
+        level: Some(Level::Balanced),
+    };
+    let files = [scan.clone(), plain];
+    let outcome = go(task(0), &files, &dir).unwrap();
+    let new = &outcome.files[0];
+    let (before, after) = outcome.sizes.unwrap();
+    assert!(after == size(new) && after * 5 < before, "{before} {after}");
+    assert!(before.abs_diff(size(&scan)) < 2000);
+    assert!(difference(&scan, new) < 8.0);
+    // The file is saved even if there is nothing to gain.
+    let outcome = go(task(1), &files, &dir).unwrap();
+    assert_eq!(outcome.files, [dir.join("plain edited.pdf")]);
+    assert_eq!(outcome.notes, ["There was nothing to make smaller."]);
+}
+
+fn line(points: &[(f32, f32)], width: f32, color: [u8; 3], marker: bool) -> Arc<Mark> {
+    Arc::new(Mark::Line(marks::Line {
+        points: points.iter().map(|&at| at.into()).collect(),
+        width,
+        color,
+        marker,
+    }))
+}
+
+fn text(text: &str, size: f32, corner: (f32, f32), turn: u16) -> Arc<Mark> {
+    Arc::new(Mark::Text(marks::Text {
+        text: text.to_owned(),
+        size,
+        color: [0; 3],
+        corner: corner.into(),
+        turn,
+    }))
+}
+
+fn image(photo: &Arc<Photo>, corner: (f32, f32), size: (f32, f32), turn: u16) -> Arc<Mark> {
+    Arc::new(Mark::Image(marks::Image {
+        photo: photo.clone(),
+        size: size.into(),
+        corner: corner.into(),
+        turn,
+    }))
+}
+
+/// Pages that are turned by themselves, or show only a part of their paper.
+fn odd_pages(path: &Path) {
+    let mut doc = Document::with_version("1.5");
+    let tree = doc.new_object_id();
+    let mut pages: Vec<Object> = Vec::new();
+    for turn in [0, 90, 180, -90, 0] {
+        // Leaves everything twice as big and moved, and closes more than it opens.
+        let content = b"Q q 2 0 0 2 30 30 cm 0.5 g 0 0 1 1 re f".to_vec();
+        let content = doc.add_object(Stream::new(dictionary! {}, content));
+        let mut page = dictionary! {
+            "Type" => "Page", "Parent" => tree, "Contents" => content, "Rotate" => turn,
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 600.into()],
+        };
+        if pages.len() == 4 {
+            // Corners can be in any order, and reach over the edge of the paper.
+            let area = vec![350.into(), 700.into(), 50.into(), 100.into()];
+            page.set("CropBox", area);
+        }
+        pages.push(doc.add_object(page).into());
+    }
+    let count = pages.len() as i64;
+    let kids = dictionary! { "Type" => "Pages", "Kids" => pages, "Count" => count };
+    doc.set_object(tree, kids);
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", catalog);
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn marks_are_where_they_were_put() {
+    let dir = folder("marks");
+    let file = dir.join("odd.pdf");
+    odd_pages(&file);
+    let picture = dir.join("photo.jpg");
+    // Upright, this one is 100 x 200, with red on top.
+    turned_jpg(&picture, &three_colors(200, 100), 6);
+    let photo = Arc::new(Photo::read(&std::fs::read(&picture).unwrap()).unwrap());
+    assert_eq!((photo.size.x, photo.size.y), (100.0, 200.0));
+
+    let sizes = [(400.0, 600.0), (600.0, 400.0), (400.0, 600.0)];
+    let sizes = [&sizes[..], &[(600.0, 400.0), (300.0, 500.0)]].concat();
+    for turn in [0, 90, 180, 270] {
+        let marks = vec![
+            line(&[(20.0, 20.0), (120.0, 20.0)], 10.0, BLUE, false),
+            line(&[(20.0, 60.0)], 12.0, GREEN, false),
+            image(&photo, (40.0, 100.0), (50.0, 100.0), 0),
+            // Turned to the right, so it goes to the left of its corner.
+            image(&photo, (280.0, 100.0), (50.0, 100.0), 90),
+        ];
+        let pages = (0..5).map(|page| PageEdit {
+            marks: marks.clone(),
+            ..edit(0, page, turn)
+        });
+        let task = put_together(pages.collect());
+        let outcome = go(task, std::slice::from_ref(&file), &dir).unwrap();
+        let new = open(&outcome.files[0]);
+        for (page, &(width, height)) in sizes.iter().enumerate() {
+            let name = format!("page {page} turned by {turn}");
+            assert_eq!(open(&file).size(page), (width, height), "{name}");
+            let drawn = new.draw(page, 1.0, &Cache::new()).unwrap();
+            // Turns it back, to look at it as it was when the marks were made.
+            let drawn = match turn {
+                90 => image::imageops::rotate270(&drawn),
+                180 => image::imageops::rotate180(&drawn),
+                270 => image::imageops::rotate90(&drawn),
+                _ => drawn,
+            };
+            assert_eq!(drawn.dimensions(), (width as u32, height as u32), "{name}");
+            for (x, y, color) in [
+                (70, 20, BLUE),
+                (18, 20, BLUE),
+                (70, 30, WHITE),
+                (20, 60, GREEN),
+                (65, 120, RED),
+                (55, 180, BLUE),
+                (80, 180, GREEN),
+                (260, 125, RED),
+                (200, 110, BLUE),
+                (200, 140, GREEN),
+                (230, 160, WHITE),
+            ] {
+                let found = drawn.get_pixel(x, y).0;
+                assert!(close(found, color), "{name}: {found:?} at {x}, {y}");
+            }
+        }
+        // One picture is enough for all pages.
+        let doc = Document::load(&outcome.files[0]).unwrap();
+        let original = std::fs::read(&picture).unwrap();
+        let same = |o: &&Object| o.as_stream().is_ok_and(|s| s.content == original);
+        assert_eq!(doc.objects.values().filter(same).count(), 1);
+    }
+}
+
+#[test]
+fn markers_let_the_page_shine_through() {
+    let dir = folder("marker");
+    let file = dir.join("r.pdf");
+    page_with(&file, "0 g 100 700 50 50 re f", vec![]);
+    let yellow = [255, 235, 90];
+    let marks = vec![line(&[(50.0, 117.0), (250.0, 117.0)], 30.0, yellow, true)];
+    let task = put_together(vec![PageEdit {
+        marks,
+        ..edit(0, 0, 0)
+    }]);
+    let outcome = go(task, &[file], &dir).unwrap();
+    let drawn = open(&outcome.files[0]).draw(0, 1.0, &Cache::new()).unwrap();
+    let at = |x, y| drawn.get_pixel(x, y).0;
+    assert!(close(at(80, 117), yellow) && close(at(120, 117), [0; 3]));
+    // Its ends are straight.
+    assert!(close(at(46, 117), WHITE) && close(at(52, 104), yellow));
+}
+
+#[test]
+fn form_fields_do_not_hide_marks() {
+    let dir = folder("fields");
+    let file = dir.join("form.pdf");
+    page_with(&file, "", vec![]);
+    let mut doc = Document::load(&file).unwrap();
+    // A field with a white background, from 100, 600 to 300, 700. Its drawing is half as big, and
+    // starts somewhere else.
+    let look = Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![5.into(), 5.into(), 105.into(), 55.into()],
+        },
+        b"1 g 5 5 100 50 re f 0 1 0 rg 5 5 10 10 re f".to_vec(),
+    );
+    let look = doc.add_object(look);
+    let field = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "F" => 4,
+        "T" => Object::string_literal("name"),
+        "Rect" => vec![100.into(), 600.into(), 300.into(), 700.into()],
+        "AP" => dictionary! { "N" => look },
+    });
+    let mut other = doc.get_dictionary(field).unwrap().clone();
+    other.set("T", Object::string_literal("other"));
+    other.set("Rect", vec![100.into(), 100.into(), 300.into(), 200.into()]);
+    let other = doc.add_object(other);
+    let page = doc.page_iter().next().unwrap();
+    let page = doc.get_dictionary_mut(page).unwrap();
+    page.set("Annots", vec![field.into(), other.into()]);
+    page.set("Rotate", 90);
+    let form = dictionary! { "Fields" => vec![field.into(), other.into()] };
+    doc.catalog_mut().unwrap().set("AcroForm", form);
+    doc.save(&file).unwrap();
+    // The page is turned, so the field goes from 600, 100 to 700, 300, and this line crosses it.
+    let marks = vec![line(&[(650.0, 50.0), (650.0, 350.0)], 20.0, RED, false)];
+    let task = put_together(vec![PageEdit {
+        marks,
+        ..edit(0, 0, 0)
+    }]);
+    let outcome = go(task, &[file], &dir).unwrap();
+    let new = open(&outcome.files[0]);
+    let drawn = new.draw(0, 1.0, &Cache::new()).unwrap();
+    for (x, y, color) in [
+        (650, 70, RED),
+        (650, 200, RED),
+        (650, 330, RED),
+        (680, 200, WHITE),
+        (610, 110, [0, 255, 0]),
+        (110, 110, [0, 255, 0]),
+    ] {
+        let found = drawn.get_pixel(x, y).0;
+        assert!(close(found, color), "{found:?} at {x}, {y}");
+    }
+    // Other programs draw fields last, whatever comes after them. So this one is a part of the page
+    // now, and only the other one can still be filled in.
+    let doc = Document::load(&outcome.files[0]).unwrap();
+    assert_eq!(field_names(&doc), ["other"]);
+}
+
+#[test]
+fn written_text_can_be_read_again() {
+    let dir = folder("text");
+    let file = dir.join("r.pdf");
+    page_with(&file, "", vec![]);
+    let words = "Hello AVATAR (1)\n\u{5831}\u{544a} \u{4eec} \u{3042}\u{d55c} \u{2713}";
+    let marks = vec![
+        text(words, 40.0, (50.0, 100.0), 0),
+        text("Hello", 40.0, (500.0, 400.0), 90),
+    ];
+    let task = |marks: &[Arc<Mark>], pages| {
+        let page = PageEdit {
+            marks: marks.to_vec(),
+            ..edit(0, 0, 0)
+        };
+        put_together(vec![page; pages])
+    };
+    let outcome = go(task(&marks, 1), std::slice::from_ref(&file), &dir).unwrap();
+    let new = &outcome.files[0];
+    let drawn = open(new).draw(0, 1.0, &Cache::new()).unwrap();
+    drawn.save(dir.join("text.png")).unwrap();
+    let ink = |x1: u32, y1: u32, x2: u32, y2: u32| {
+        let dark = (x1..x2).flat_map(|x| (y1..y2).map(move |y| (x, y)));
+        dark.filter(|&(x, y)| drawn.get_pixel(x, y).0[0] < 128)
+            .count()
+    };
+    // Everything is inside the box that the window shows.
+    let frame = marks[0].frame();
+    let (right, bottom) = (50 + frame.size.x as u32, 100 + frame.size.y as u32);
+    assert!(ink(50, 100, right, bottom) > 1500);
+    assert_eq!(ink(0, 0, 595, 100) + ink(0, 100, 48, 842), 0);
+    assert_eq!(ink(right + 2, 100, 440, 842) + ink(0, bottom, 440, 842), 0);
+    let frame = marks[1].frame();
+    let left = 500 - frame.size.y as u32;
+    assert!(ink(left, 400, 500, 400 + frame.size.x as u32 + 2) > 300);
+
+    // The words are in the file as text, in a font of its own.
+    let doc = Document::load(new).unwrap();
+    let read = doc.extract_text(&[1]).unwrap_or_default();
+    eprintln!("{read:?}");
+    let all = all_text(new);
+    for letter in ["0048", "5831", "544A", "4EEC", "3042", "D55C", "2713"] {
+        assert!(all.contains(&format!("<{letter}>")), "{letter} is missing");
+    }
+    assert!(all.contains("+SegoeUI") && all.contains("+MicrosoftJhengHeiRegular"));
+    assert!(size(new) < 60_000, "{} bytes", size(new));
+    // More text with the same letters hardly makes it bigger.
+    let outcome = go(task(&marks, 20), &[file], &dir).unwrap();
+    assert!(size(&outcome.files[0]) < size(new) + 20_000);
 }
 
 /// Average difference between two pictures of the same page.
@@ -713,18 +1061,9 @@ fn existing_files_are_never_replaced() {
     std::fs::write(dir.join("a page 1.pdf"), "mine").unwrap();
     std::fs::create_dir(dir.join("a pages")).unwrap();
     for _ in 0..2 {
-        go(
-            Task::EditPages(keep([0])),
-            std::slice::from_ref(&file),
-            &dir,
-        )
-        .unwrap();
-        go(
-            Task::EveryPage(keep(0..2)),
-            std::slice::from_ref(&file),
-            &dir,
-        )
-        .unwrap();
+        for task in [Task::TakeOut(vec![0]), Task::Split(Split::EveryPage)] {
+            go(task, std::slice::from_ref(&file), &dir).unwrap();
+        }
     }
     assert_eq!(
         names(&dir),
@@ -762,7 +1101,8 @@ fn locked_and_broken_files_are_explained() {
 
     let tasks = [
         Task::Merge,
-        Task::EveryPage(keep([0])),
+        put_together(vec![edit(0, 0, 0)]),
+        Task::Split(Split::EveryPage),
         Task::Unlock,
         Task::Compress(Level::Strong),
         Task::PdfToImages(Format::Jpg, 72),
@@ -809,7 +1149,7 @@ fn cancelling_leaves_nothing_behind() {
     report(&file, "a", &colors);
     for task in [
         Task::PdfToImages(Format::Png, 200),
-        Task::EveryPage(keep(0..60)),
+        Task::Split(Split::EveryPage),
         Task::Merge,
     ] {
         let running = Running::start(task, vec![file.clone().into()], dir.clone(), || {});
@@ -891,15 +1231,19 @@ fn long_documents_are_fast() {
     let files = [file.clone(), file];
     for task in [
         Task::Merge,
-        Task::EditPages(keep((0..2000).step_by(2))),
-        Task::EveryPage(keep(0..2000)),
+        Task::TakeOut((0..2000).step_by(2).collect()),
+        put_together((0..2000).map(|page| edit(page % 2, page, 0)).collect()),
+        Task::Split(Split::EveryPage),
         Task::Compress(Level::Balanced),
         Task::PdfToImages(Format::Jpg, 72),
     ] {
         let start = std::time::Instant::now();
         let outcome = go(
             task.clone(),
-            &files[..1 + usize::from(task == Task::Merge)],
+            match task {
+                Task::Merge | Task::Edit { .. } => &files,
+                _ => &files[..1],
+            },
             &dir,
         )
         .unwrap();
@@ -939,9 +1283,17 @@ fn real_files_look_the_same_afterwards() {
             .collect();
         let moved: Vec<(usize, usize)> = some.iter().copied().zip(0..).collect();
         let same: Vec<(usize, usize)> = some.iter().map(|&p| (p, p)).collect();
+        // A mark in the upper left corner must not change anything else on the page.
+        let mark = [line(&[(6.0, 6.0), (26.0, 6.0)], 6.0, BLUE, false)];
+        let marked = some.iter().map(|&page| PageEdit {
+            marks: mark.to_vec(),
+            ..edit(0, page, 0)
+        });
+        let marked = put_together(marked.collect());
         for (task, files, pairs, limit) in [
             (Task::Merge, vec![file.clone(), file.clone()], twice, 0.01),
-            (Task::EditPages(keep(some)), vec![file.clone()], moved, 0.01),
+            (Task::TakeOut(some), vec![file.clone()], moved.clone(), 0.01),
+            (marked.clone(), vec![file.clone()], moved, 0.01),
             (Task::Unlock, vec![file.clone()], same.clone(), 0.01),
             (
                 Task::Compress(Level::Balanced),
@@ -958,8 +1310,14 @@ fn real_files_look_the_same_afterwards() {
             let pages = open(new);
             let mut worst: f64 = 0.0;
             for (before, after) in pairs {
-                let a = original.draw(before, 1.0, &Cache::new()).unwrap();
+                let mut a = original.draw(before, 1.0, &Cache::new()).unwrap();
                 let b = pages.draw(after, 1.0, &Cache::new()).unwrap();
+                if task == marked {
+                    assert!(close(b.get_pixel(16, 6).0, BLUE), "{name}: page {before}");
+                    for (x, y) in (0..32).flat_map(|x| (0..12).map(move |y| (x, y))) {
+                        a.put_pixel(x, y, *b.get_pixel(x, y));
+                    }
+                }
                 assert_eq!(a.dimensions(), b.dimensions());
                 let sum: u64 = a
                     .as_raw()

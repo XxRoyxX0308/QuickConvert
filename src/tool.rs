@@ -56,8 +56,10 @@ pub fn count_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    /// The main tool, which can do most of what the others do.
+    Edit,
     Merge,
-    EditPages,
+    Split,
     Compress,
     Unlock,
     PdfToImages,
@@ -66,9 +68,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [
+    pub const ALL: [Tool; 8] = [
+        Tool::Edit,
         Tool::Merge,
-        Tool::EditPages,
+        Tool::Split,
         Tool::Compress,
         Tool::Unlock,
         Tool::PdfToImages,
@@ -78,8 +81,9 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
+            Tool::Edit => "Edit PDF",
             Tool::Merge => "Merge PDF",
-            Tool::EditPages => "Edit pages",
+            Tool::Split => "Split PDF",
             Tool::Compress => "Compress PDF",
             Tool::Unlock => "Unlock PDF",
             Tool::PdfToImages => "PDF to images",
@@ -90,20 +94,21 @@ impl Tool {
 
     pub fn about(self) -> &'static str {
         match self {
-            Tool::Merge => "Join PDFs and images into one PDF, in the order you like.",
-            Tool::EditPages => "Split a PDF, or turn, move and remove its pages.",
+            Tool::Edit => "Everything for PDFs in one place.",
+            Tool::Merge => "Join PDFs and images into one PDF.",
+            Tool::Split => "Cut a PDF up, or take pages out.",
             Tool::Compress => "Make a PDF smaller, so it is easier to send.",
             Tool::Unlock => "Save a copy that opens without the password.",
-            Tool::PdfToImages => "Save every page as a JPG or PNG image.",
-            Tool::ImagesToPdf => "Put photos and scans together in one PDF.",
+            Tool::PdfToImages => "Save every page as a JPG or PNG.",
+            Tool::ImagesToPdf => "Put photos and scans in one PDF.",
             Tool::ConvertImages => "Turn WebP, PNG, TIFF and others into JPG or PNG.",
         }
     }
 
     pub fn takes(self) -> &'static [Kind] {
         match self {
-            Tool::Merge => &[Kind::Pdf, Kind::Image],
-            Tool::EditPages | Tool::Compress | Tool::Unlock | Tool::PdfToImages => &[Kind::Pdf],
+            Tool::Edit | Tool::Merge => &[Kind::Pdf, Kind::Image],
+            Tool::Split | Tool::Compress | Tool::Unlock | Tool::PdfToImages => &[Kind::Pdf],
             Tool::ImagesToPdf | Tool::ConvertImages => &[Kind::Image],
         }
     }
@@ -112,14 +117,24 @@ impl Tool {
         Kind::of(path).is_some_and(|kind| self.takes().contains(&kind))
     }
 
-    /// Pages are edited in one file at a time, everything else works with any number.
+    /// One file is split at a time, everything else works with any number.
     pub fn takes_many(self) -> bool {
-        self != Tool::EditPages
+        self != Tool::Split
     }
 
-    /// Whether the order of the files changes the result.
+    /// Whether the pages of the files are shown, instead of a list of the files.
+    pub fn shows_pages(self) -> bool {
+        matches!(self, Tool::Edit | Tool::Split)
+    }
+
+    /// Whether the files are put together, so that one file can be there twice.
+    pub fn joins(self) -> bool {
+        matches!(self, Tool::Edit | Tool::Merge | Tool::ImagesToPdf)
+    }
+
+    /// Whether the order of the files in the list changes the result.
     pub fn ordered(self) -> bool {
-        matches!(self, Tool::Merge | Tool::ImagesToPdf)
+        self.joins() && !self.shows_pages()
     }
 }
 

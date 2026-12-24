@@ -5,6 +5,7 @@ use crate::tool::{Kind, Tool};
 use eframe::egui::{
     self, Align2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
+use egui_phosphor::regular as icons;
 
 /// A sheet of paper with a folded corner. Its height is `size`.
 struct Sheet {
@@ -114,7 +115,13 @@ pub fn scene(painter: &Painter, tool: Tool, center: Pos2, scale: f32, strength: 
             place(pdf(60.0), -52.0, 12.0);
             place(pdf(84.0), 70.0, 0.0);
         }
-        Tool::EditPages => {
+        Tool::Edit => {
+            place(pdf(66.0), -88.0, -8.0);
+            place(picture(66.0, "JPG"), -58.0, 8.0);
+            place(pdf(88.0), 66.0, 0.0);
+            badge(icons::PENCIL_SIMPLE, 94.0, 30.0);
+        }
+        Tool::Split => {
             place(pdf(84.0), -70.0, 0.0);
             place(pdf(52.0), 46.0, -18.0);
             place(pdf(52.0), 94.0, -18.0);
@@ -126,9 +133,9 @@ pub fn scene(painter: &Painter, tool: Tool, center: Pos2, scale: f32, strength: 
         }
         Tool::Unlock => {
             place(pdf(84.0), -68.0, 0.0);
-            badge(egui_phosphor::regular::LOCK_SIMPLE, -40.0, 28.0);
+            badge(icons::LOCK_SIMPLE, -40.0, 28.0);
             place(pdf(84.0), 64.0, 0.0);
-            badge(egui_phosphor::regular::LOCK_SIMPLE_OPEN, 92.0, 28.0);
+            badge(icons::LOCK_SIMPLE_OPEN, 92.0, 28.0);
         }
         Tool::PdfToImages => {
             place(pdf(84.0), -66.0, 0.0);
@@ -149,6 +156,120 @@ pub fn scene(painter: &Painter, tool: Tool, center: Pos2, scale: f32, strength: 
     let stroke = Stroke::new(2.5 * scale, ink);
     painter.line_segment([at(-13.0, 0.0), at(15.0, 0.0)], stroke);
     painter.line(vec![at(8.0, -7.0), at(15.0, 0.0), at(8.0, 7.0)], stroke);
+}
+
+/// A small symbol for a tool, on the color of what goes in and of what comes out.
+pub fn symbol(painter: &Painter, tool: Tool, center: Pos2, strength: f32) {
+    let (pink, yellow) = (
+        (theme::PINK, theme::PINK_EDGE),
+        (theme::YELLOW, theme::YELLOW_EDGE),
+    );
+    let (icon, from, to) = match tool {
+        Tool::Edit => (icons::PENCIL_SIMPLE, pink, pink),
+        Tool::Merge => (icons::STACK_PLUS, pink, pink),
+        Tool::Split => (icons::SCISSORS, pink, pink),
+        Tool::Compress => (icons::ARROWS_IN, pink, pink),
+        Tool::Unlock => (icons::LOCK_SIMPLE_OPEN, pink, pink),
+        Tool::PdfToImages => (icons::IMAGES, pink, yellow),
+        Tool::ImagesToPdf => (icons::FILES, yellow, pink),
+        Tool::ConvertImages => (icons::ARROWS_LEFT_RIGHT, yellow, yellow),
+    };
+    let soft = |c: Color32| theme::SHEET.lerp_to_gamma(c, strength);
+    let rect = Rect::from_center_size(center, Vec2::splat(46.0));
+    painter.rect_filled(rect, 10, soft(from.0));
+    // The right half has the color of what comes out.
+    let right = rect.with_min_x(center.x);
+    let half = painter.with_clip_rect(painter.clip_rect().intersect(right));
+    half.rect_filled(rect, 10, soft(to.0));
+    for (painter, edge) in [(painter, from.1), (&half, to.1)] {
+        let edge = Stroke::new(1.2, soft(edge));
+        painter.rect_stroke(rect, 10, edge, StrokeKind::Inside);
+    }
+    let font = regular(24.0);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon,
+        font,
+        soft(theme::CARBON),
+    );
+}
+
+/// A page that someone worked on: a marked line, a picture and a signature. Its height is `h`.
+pub fn worked_page(painter: &Painter, center: Pos2, h: f32) {
+    // Two more pages show below it.
+    for (x, y, fill, edge) in [
+        (0.11, 0.05, theme::YELLOW, theme::YELLOW_EDGE),
+        (0.055, 0.025, theme::PINK, theme::PINK_EDGE),
+    ] {
+        let rect = Rect::from_center_size(center + vec2(x, y) * h, vec2(h * 0.74, h));
+        painter.rect(rect, 3, fill, Stroke::new(1.2, edge), StrokeKind::Inside);
+    }
+    let rect = Rect::from_center_size(center, vec2(h * 0.74, h));
+    let stroke = Stroke::new(1.2, theme::PINK_EDGE);
+    painter.rect(rect, 3, theme::SHEET, stroke, StrokeKind::Inside);
+    let at = |x: f32, y: f32| rect.min + rect.size() * vec2(x, y);
+
+    let marked = Rect::from_min_max(at(0.09, 0.275), at(0.66, 0.345));
+    painter.rect_filled(marked, 0, theme::YELLOW);
+    let line = |y: f32, end: f32, width: f32, color: Color32| {
+        painter.line_segment([at(0.12, y), at(end, y)], Stroke::new(h * width, color));
+    };
+    line(0.13, 0.52, 0.032, theme::INK);
+    for (y, end) in [(0.24, 0.88), (0.31, 0.62), (0.38, 0.88), (0.45, 0.4)] {
+        line(
+            y,
+            end,
+            0.014,
+            theme::LINE.lerp_to_gamma(theme::INK_SOFT, 0.35),
+        );
+    }
+    let photo = Rect::from_min_max(at(0.12, 0.53), at(0.52, 0.74));
+    let edge = Stroke::new(1.0, theme::YELLOW_EDGE);
+    painter.rect(photo, 2, theme::YELLOW, edge, StrokeKind::Inside);
+    let in_photo = |x: f32, y: f32| photo.min + photo.size() * vec2(x, y);
+    painter.circle_filled(in_photo(0.75, 0.3), h * 0.018, theme::YELLOW_INK);
+    let hill = vec![
+        in_photo(0.08, 0.92),
+        in_photo(0.42, 0.35),
+        in_photo(0.78, 0.92),
+    ];
+    painter.add(Shape::convex_polygon(
+        hill,
+        theme::YELLOW_EDGE,
+        Stroke::NONE,
+    ));
+
+    // A signature, drawn by hand.
+    let points = [
+        (0.52, 0.88),
+        (0.57, 0.78),
+        (0.6, 0.8),
+        (0.58, 0.9),
+        (0.63, 0.84),
+        (0.66, 0.88),
+        (0.7, 0.83),
+        (0.72, 0.88),
+        (0.77, 0.82),
+        (0.79, 0.88),
+        (0.9, 0.84),
+    ];
+    let signature = crate::marks::Line {
+        points: points.map(|(x, y)| at(x, y)).to_vec(),
+        width: h * 0.012,
+        color: [0; 3],
+        marker: false,
+    };
+    let stroke = Stroke::new(h * 0.012, theme::CARBON);
+    painter.add(Shape::line(signature.smooth(1.5), stroke));
+    let pen = regular(h * 0.17);
+    painter.text(
+        at(0.9, 0.84),
+        Align2::LEFT_BOTTOM,
+        icons::PENCIL_SIMPLE_LINE,
+        pen,
+        theme::CARBON,
+    );
 }
 
 /// A dashed frame that files can be dropped into.
@@ -233,7 +354,7 @@ pub fn icon(size: u32) -> egui::IconData {
 /// A round check mark.
 pub fn check(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     painter.circle_filled(center, radius, color);
-    let icon = egui_phosphor::regular::CHECK;
+    let icon = icons::CHECK;
     painter.text(
         center,
         Align2::CENTER_CENTER,
